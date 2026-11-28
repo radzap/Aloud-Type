@@ -135,7 +135,7 @@ fn raise_windows_of_process(_pid: u32) {}
 impl Spawner for ExeSpawner {
     type Child = ProcessChild;
     fn spawn(&mut self) -> io::Result<ProcessChild> {
-        std::process::Command::new(&self.0)
+        aloud_type_config::hidden_command(&self.0)
             .spawn()
             .map(ProcessChild)
     }

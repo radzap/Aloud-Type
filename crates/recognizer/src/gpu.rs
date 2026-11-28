@@ -210,7 +210,7 @@ pub fn select(setting: &Gpu, state: &State, installed: &[GpuDevice]) -> Selectio
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Command-line flag of the probe mode of the one executable.
 pub const PROBE_FLAG: &str = "--probe-gpu";
@@ -305,17 +305,12 @@ impl StdChildRunner {
 
 impl ChildRunner for StdChildRunner {
     fn run(&self, args: &[String], timeout: Duration) -> ChildOutcome {
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = aloud_type_config::hidden_command(&self.program);
         cmd.args(&self.prefix)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return ChildOutcome::SpawnFailed(e.to_string()),
@@ -552,16 +547,14 @@ pub const DISPLAY_CLASS_KEY: &str =
 pub fn installed_adapters() -> Vec<GpuDevice> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let out = Command::new("reg")
+        // reg.exe is a console program: hidden_command keeps a console window from flashing
+        // up at every model load.
+        let out = aloud_type_config::hidden_command("reg")
             // Only values whose name contains "Driver": the full subtree dump is megabytes of
             // driver data and took over a minute on an NVIDIA machine.
             .args(["query", DISPLAY_CLASS_KEY, "/s", "/v", "/f", "Driver"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
-            // reg.exe is a console program: without this, a console window flashes up at
-            // every model load because the app itself has no console.
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .output();
         match out {
             Ok(o) => parse_display_adapters(&String::from_utf8_lossy(&o.stdout)),

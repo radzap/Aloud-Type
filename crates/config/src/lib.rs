@@ -5,6 +5,7 @@ mod localtime;
 mod log;
 mod notice;
 mod paths;
+mod process;
 mod settings;
 mod state;
 
@@ -14,5 +15,6 @@ pub use localtime::LocalTime;
 pub use log::{log_file_name, verbose_requested, Event, Logger, LOG_FILE_NAME, VERBOSE_FLAG};
 pub use notice::SettingsNotice;
 pub use paths::AppPaths;
+pub use process::hidden_command;
 pub use settings::*;
 pub use state::{GpuProbe, State};

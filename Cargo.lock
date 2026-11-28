@@ -49,6 +49,7 @@ dependencies = [
 name = "aloud-type-platform-windows"
 version = "0.1.0"
 dependencies = [
+ "aloud-type-config",
  "aloud-type-core",
  "cpal",
  "tempfile",

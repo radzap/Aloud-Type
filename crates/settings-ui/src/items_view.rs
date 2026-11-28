@@ -329,7 +329,7 @@ pub fn muted<'a>(t: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
 }
 
 fn open_link(url: &str) {
-    let _ = std::process::Command::new("rundll32")
+    let _ = aloud_type_config::hidden_command("rundll32")
         .args(["url.dll,FileProtocolHandler", url])
         .spawn();
 }

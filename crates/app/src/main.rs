@@ -40,7 +40,7 @@ fn main() {
 #[cfg(windows)]
 fn run_settings_window() -> i32 {
     let exe = std::env::current_exe().map(|e| aloud_type_app::wiring::settings_exe_beside(&e));
-    match exe.and_then(|e| std::process::Command::new(e).status()) {
+    match exe.and_then(|e| aloud_type_config::hidden_command(e).status()) {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("Could not start the Settings window: {e}");
@@ -192,7 +192,6 @@ mod host {
     struct ExeBackground(Option<std::process::Child>);
     impl BackgroundSpawner for ExeBackground {
         fn spawn_background_models(&mut self) {
-            use std::os::windows::process::CommandExt;
             if self
                 .0
                 .as_mut()
@@ -200,11 +199,9 @@ mod host {
             {
                 return;
             }
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             self.0 = std::env::current_exe().ok().and_then(|exe| {
-                std::process::Command::new(settings_exe_beside(&exe))
+                aloud_type_config::hidden_command(settings_exe_beside(&exe))
                     .arg("--background-models")
-                    .creation_flags(CREATE_NO_WINDOW)
                     .spawn()
                     .ok()
             });

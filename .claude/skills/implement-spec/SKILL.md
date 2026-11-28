@@ -29,9 +29,10 @@ Communication to and from subagents should be sparse. Communicate primarily thro
 4. Use a fresh **implementer subagent** for each ticket, each in its own worktree on its own branch. Each implementer subagent:
    - confirms its worktree is based on the integration branch before starting, and resets onto it if not;
    - calls the Skill tool with `tdd` to build the ticket;
-   - merges the integration branch tip into its own branch before reporting done
+   - merges the integration branch tip into its own branch before reporting done;
+   - ends its report with a **criteria ledger**: every acceptance criterion in the ticket, quoted, each marked `met` (with the test or command that shows it) or `unmet` (with why). A ticket with any `unmet` criterion is reported `blocked`, never `resolved`, and its Status line stays open.
 
-5. Once an **implementer subagent** completes, merge its work to the integration branch with a **merger subagent**.
+5. Once an **implementer subagent** completes, read its criteria ledger. Every `unmet` or missing criterion gets an owner: send the subagent back to finish it (SendMessage), or add it to a named ticket on the task graph. When every criterion is `met` or owned, merge the work to the integration branch with a **merger subagent**.
 
 6. If this changes the **frontier** of available tickets, kick off more **implementer subagents** to work on the new tickets. This allows for maximum concurrency.
 

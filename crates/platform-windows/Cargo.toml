@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 aloud-type-core.workspace = true
+aloud-type-config = { path = "../config" }
 cpal = "=0.18.2"
 winreg = "0.56.0"
 
