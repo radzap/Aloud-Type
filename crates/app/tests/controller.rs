@@ -32,7 +32,6 @@ fn rig(script: Vec<&str>) -> Rig {
         script,
         ControllerConfig {
             chunk_ms: CHUNK_MS,
-            hangover_ms: 1000,
         },
     )
 }
@@ -371,7 +370,6 @@ fn a_brief_non_speech_verdict_inside_speech_does_not_cut_a_hole_in_the_audio() {
         settings: Box::new(DictationSettings::default),
         config: ControllerConfig {
             chunk_ms: CHUNK_MS,
-            hangover_ms: 1000,
         },
     });
     kb.press(KeyEvent::DictationKeyDown);
@@ -424,7 +422,6 @@ fn a_decode_longer_than_the_stall_limit_is_not_a_disconnected_microphone() {
         settings: Box::new(DictationSettings::default),
         config: ControllerConfig {
             chunk_ms: CHUNK_MS,
-            hangover_ms: 1000,
         },
     });
     kb.press(KeyEvent::DictationKeyDown);
@@ -468,7 +465,6 @@ fn a_microphone_that_stops_delivering_during_a_slow_decode_is_still_caught() {
         settings: Box::new(DictationSettings::default),
         config: ControllerConfig {
             chunk_ms: CHUNK_MS,
-            hangover_ms: 1000,
         },
     });
     kb.press(KeyEvent::DictationKeyDown);

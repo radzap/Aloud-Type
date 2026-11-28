@@ -78,15 +78,12 @@ pub trait TypingFaults {
 pub struct ControllerConfig {
     /// Audio is handed to Streaming insertion in chunks of this length.
     pub chunk_ms: u64,
-    /// Chunks this soon after speech still count as speech (no holes inside a sentence).
-    pub hangover_ms: u64,
 }
 
 impl Default for ControllerConfig {
     fn default() -> Self {
         Self {
             chunk_ms: 600,
-            hangover_ms: 1000,
         }
     }
 }
@@ -113,26 +110,17 @@ impl Recognizer for SharedRec {
         self.0.borrow_mut().recognize(a, l, p)
     }
 }
-/// The voice gate with a hangover: chunks shortly after speech still count as
-/// speech, so a quiet moment inside a sentence is not cut out of the audio.
+/// The voice gate, recording each verdict for the Listening indicator. Quiet
+/// moments inside a sentence are kept by Streaming insertion itself.
 struct SharedGate {
     inner: Rc<RefCell<Box<dyn VoiceGate>>>,
     raw: Rc<Cell<Option<bool>>>,
-    hangover_samples: usize,
-    quiet_samples: usize,
-    heard: bool,
 }
 impl VoiceGate for SharedGate {
     fn is_speech(&mut self, a: &[f32]) -> bool {
         let r = self.inner.borrow_mut().is_speech(a);
         self.raw.set(Some(r));
-        if r {
-            self.heard = true;
-            self.quiet_samples = 0;
-        } else {
-            self.quiet_samples += a.len();
-        }
-        r || (self.heard && self.quiet_samples <= self.hangover_samples)
+        r
     }
 }
 struct SharedSink(Rc<RefCell<Box<dyn TextSink>>>);
@@ -356,9 +344,6 @@ impl<K: Keyboard, C: Clock + Clone> Controller<K, C> {
                     SharedGate {
                         inner: self.gate.clone(),
                         raw: self.last_gate.clone(),
-                        hangover_samples: (self.config.hangover_ms * 16) as usize,
-                        quiet_samples: 0,
-                        heard: false,
                     },
                     SharedSink(self.sink.clone()),
                     self.clock.clone(),

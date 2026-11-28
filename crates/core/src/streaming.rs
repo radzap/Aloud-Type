@@ -30,8 +30,15 @@ pub trait TextSink {
 pub struct StreamingConfig {
     /// A single decode taking longer than this means the recognizer is too slow.
     pub slow_decode_ms: Millis,
-    /// In fallback mode, silence this long counts as the speaker pausing.
+    /// Non-speech this long ends the utterance (in both modes); anything
+    /// shorter stays in the audio so a sentence is never spliced together.
     pub pause_ms: Millis,
+    /// This much of the non-speech audio just before speech is kept and put in
+    /// front of it, so a word the voice gate only caught late is not clipped.
+    pub preroll_ms: Millis,
+    /// Up to this many characters of the text already typed are given to the
+    /// recognizer as context for the next utterance.
+    pub prompt_chars: usize,
     /// Segments at or above this no-speech probability are dropped.
     pub no_speech_threshold: f32,
     /// A single utterance is capped at this many 16 kHz samples (about 15 s).
@@ -45,6 +52,8 @@ impl Default for StreamingConfig {
         Self {
             slow_decode_ms: 1000,
             pause_ms: 700,
+            preroll_ms: 400,
+            prompt_chars: 200,
             no_speech_threshold: 0.6,
             max_utterance_samples: 15_000 * SAMPLES_PER_MS as usize,
             too_slow_ms: 30_000,
@@ -65,8 +74,14 @@ pub struct StreamingInsertion<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock
     typed_words: usize,
     typed_any: bool,
     fallback: bool,
-    heard_speech: bool,
-    last_speech_at: Millis,
+    /// Non-speech samples since the last speech in the open utterance.
+    quiet_samples: usize,
+    /// The tail of the most recent non-speech audio not kept in an utterance.
+    preroll: Vec<f32>,
+    /// Everything typed this Dictation.
+    typed: String,
+    /// Context given to the recognizer for the current utterance.
+    prompt: Option<String>,
     start: Option<Millis>,
     fed_samples: u64,
     fault: Option<TypingFault>,
@@ -97,8 +112,10 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
             typed_words: 0,
             typed_any: false,
             fallback: false,
-            heard_speech: false,
-            last_speech_at: 0,
+            quiet_samples: 0,
+            preroll: Vec::new(),
+            typed: String::new(),
+            prompt: None,
             start: None,
             fed_samples: 0,
             fault: None,
@@ -130,12 +147,21 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
         self.start.get_or_insert(now);
         self.fed_samples += samples.len() as u64;
         if !self.gate.is_speech(samples) {
-            // Non-speech never reaches the recognizer; it only times pauses.
-            self.on_silence(now);
+            self.on_silence(samples);
             return;
         }
-        self.heard_speech = true;
-        self.last_speech_at = now;
+        self.quiet_samples = 0;
+        if self.audio.is_empty() {
+            // Speech starts an utterance: the gate needs a stretch of speech
+            // before it says so, and the audio just before may hold its start.
+            let preroll = std::mem::take(&mut self.preroll);
+            self.append(&preroll);
+        }
+        self.append(samples);
+    }
+
+    /// Add audio to the utterance, splitting it at the length cap.
+    fn append(&mut self, samples: &[f32]) {
         let mut rest = samples;
         while !rest.is_empty() && self.fault.is_none() {
             let room = self
@@ -162,13 +188,27 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
         }
     }
 
-    fn on_silence(&mut self, now: Millis) {
-        if self.fallback
-            && self.heard_speech
-            && now.saturating_sub(self.last_speech_at) >= self.config.pause_ms
-        {
+    /// Non-speech never starts an utterance. Inside one, a short quiet moment
+    /// stays in the audio; a pause ends the utterance at a natural boundary.
+    fn on_silence(&mut self, samples: &[f32]) {
+        if !self.audio.is_empty() {
+            self.quiet_samples += samples.len();
+            let pause = (self.config.pause_ms * SAMPLES_PER_MS) as usize;
+            if self.quiet_samples < pause {
+                self.append(samples);
+                return;
+            }
             self.finish_utterance();
+            self.undecoded = false;
         }
+        self.keep_preroll(samples);
+    }
+
+    fn keep_preroll(&mut self, samples: &[f32]) {
+        let keep = (self.config.preroll_ms * SAMPLES_PER_MS) as usize;
+        self.preroll.extend_from_slice(samples);
+        let excess = self.preroll.len().saturating_sub(keep);
+        self.preroll.drain(..excess);
     }
 
     fn stream_decode(&mut self) {
@@ -199,7 +239,8 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
         self.last_decode = None;
         self.previous.clear();
         self.typed_words = 0;
-        self.heard_speech = false;
+        self.quiet_samples = 0;
+        self.prompt = prompt_tail(&self.typed, self.config.prompt_chars);
         self.check_too_slow(&words);
     }
 
@@ -240,7 +281,7 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
 
     fn decode_audio(&mut self) -> Vec<String> {
         self.recognizer
-            .recognize(&self.audio, &self.language, None)
+            .recognize(&self.audio, &self.language, self.prompt.as_deref())
             .iter()
             .filter(|s| !should_drop(s, self.config.no_speech_threshold))
             .flat_map(|s| {
@@ -269,9 +310,24 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
             chunk
         };
         self.sink.type_text(&text);
+        self.typed.push_str(&text);
         self.typed_any = true;
         self.typed_words = upto;
     }
+}
+
+/// The last `max_chars` characters of `typed`, starting at a word boundary.
+fn prompt_tail(typed: &str, max_chars: usize) -> Option<String> {
+    let typed = typed.trim();
+    let n = typed.chars().count();
+    let tail = if n <= max_chars {
+        typed
+    } else {
+        let cut: String = typed.chars().skip(n - max_chars).collect();
+        let (_, rest) = cut.split_once(char::is_whitespace).unwrap_or(("", &cut));
+        return Some(rest.trim_start().to_string()).filter(|t| !t.is_empty());
+    };
+    Some(tail.to_string()).filter(|t| !t.is_empty())
 }
 
 #[cfg(test)]
@@ -295,10 +351,18 @@ mod tests {
     }
 
     /// Recognizer wrapper that makes each decode take `ms` on the fake clock.
-    struct Timed(FakeRecognizer, FakeClock, Millis, Rc<RefCell<Vec<usize>>>);
+    /// It also records each decode's window length and prompt.
+    struct Timed(
+        FakeRecognizer,
+        FakeClock,
+        Millis,
+        Rc<RefCell<Vec<usize>>>,
+        Rc<RefCell<Vec<Option<String>>>>,
+    );
     impl Recognizer for Timed {
         fn recognize(&mut self, a: &[f32], l: &str, p: Option<&str>) -> Vec<Segment> {
             self.3.borrow_mut().push(a.len());
+            self.4.borrow_mut().push(p.map(Into::into));
             self.1.advance(self.2);
             self.0.recognize(a, l, p)
         }
@@ -323,8 +387,8 @@ mod tests {
     struct Rig {
         ins: StreamingInsertion<Timed, FakeVoiceGate, FakeSink, FakeClock>,
         sink: FakeSink,
-        clock: FakeClock,
         lens: Rc<RefCell<Vec<usize>>>,
+        prompts: Rc<RefCell<Vec<Option<String>>>>,
     }
 
     fn rig(script: Vec<&str>, decode_ms: Millis) -> Rig {
@@ -335,12 +399,13 @@ mod tests {
         let clock = FakeClock::new();
         let sink = FakeSink::default();
         let lens = Rc::new(RefCell::new(Vec::new()));
+        let prompts = Rc::new(RefCell::new(Vec::new()));
         let mut rec = FakeRecognizer::new();
         for s in script {
             rec = rec.then(s);
         }
         let ins = StreamingInsertion::new(
-            Timed(rec, clock.clone(), decode_ms, lens.clone()),
+            Timed(rec, clock.clone(), decode_ms, lens.clone(), prompts.clone()),
             FakeVoiceGate(0.5),
             sink.clone(),
             clock.clone(),
@@ -350,13 +415,17 @@ mod tests {
         Rig {
             ins,
             sink,
-            clock,
             lens,
+            prompts,
         }
     }
 
     const SPEECH: [f32; 4] = [0.9; 4];
     const SILENCE: [f32; 4] = [0.0; 4];
+    /// Non-speech as long as the default pause (700 ms).
+    static PAUSE: [f32; 11_200] = [0.0; 11_200];
+    /// The default pre-roll (400 ms) in samples.
+    const PREROLL: usize = 6_400;
 
     #[test]
     fn types_only_words_two_decodes_agree_on_and_holds_back_the_last() {
@@ -383,8 +452,8 @@ mod tests {
         r.ins.decode_pending();
         assert_eq!(
             *r.lens.borrow(),
-            vec![12],
-            "one decode of the three speech chunks"
+            vec![16],
+            "one decode of the three speech chunks and the quiet moment after them"
         );
         r.ins.decode_pending();
         assert_eq!(r.lens.borrow().len(), 1, "nothing new: no decode");
@@ -454,8 +523,7 @@ mod tests {
         r.ins.feed(&SPEECH); // slow decode triggers fallback
         r.ins.feed(&SPEECH);
         assert_eq!(r.sink.typed(), "");
-        r.clock.advance(800);
-        r.ins.feed(&SILENCE);
+        r.ins.feed(&PAUSE);
         assert_eq!(r.sink.typed(), "hello world");
         r.ins.end();
         assert_eq!(r.sink.typed(), "hello world");
@@ -465,12 +533,71 @@ mod tests {
     fn fallback_utterances_are_separated_by_one_space() {
         let mut r = rig(vec!["one", "one two", "three"], 1500);
         r.ins.feed(&SPEECH);
-        r.clock.advance(800);
-        r.ins.feed(&SILENCE);
+        r.ins.feed(&PAUSE);
         assert_eq!(r.sink.typed(), "one two");
         r.ins.feed(&SPEECH);
         r.ins.end();
         assert_eq!(r.sink.typed(), "one two three");
+    }
+
+    #[test]
+    fn a_pause_ends_the_utterance_in_streaming_mode_and_types_all_of_it() {
+        let mut r = rig(vec!["hello wor", "hello world", "hello world", "next"], 10);
+        r.ins.feed(&SPEECH);
+        r.ins.feed(&SILENCE); // a short quiet moment stays in the audio
+        assert_eq!(*r.lens.borrow(), vec![4, 8]);
+        r.ins.feed(&PAUSE);
+        assert_eq!(r.sink.typed(), "hello world", "the pause flushes every word");
+        assert_eq!(r.lens.borrow().len(), 3, "the closing decode");
+        r.ins.feed(&SPEECH);
+        assert_eq!(
+            r.lens.borrow()[3],
+            PREROLL + 4,
+            "a fresh utterance: pre-roll and new speech only"
+        );
+    }
+
+    #[test]
+    fn speech_gets_the_audio_just_before_it_as_preroll() {
+        let mut r = rig(vec!["hello"], 10);
+        r.ins.feed(&[0.0; 9_600]); // a whole 600 ms chunk the gate called non-speech
+        assert!(r.lens.borrow().is_empty());
+        r.ins.feed(&SPEECH);
+        assert_eq!(*r.lens.borrow(), vec![PREROLL + 4]);
+    }
+
+    #[test]
+    fn preroll_is_never_longer_than_there_was_audio() {
+        let mut r = rig(vec!["hello"], 10);
+        r.ins.feed(&SILENCE);
+        r.ins.feed(&SPEECH);
+        assert_eq!(*r.lens.borrow(), vec![8]);
+    }
+
+    #[test]
+    fn the_text_typed_so_far_is_the_prompt_for_the_next_utterance() {
+        let mut r = rig(vec!["Hello there.", "Hello there.", "and then more"], 10);
+        r.ins.feed(&SPEECH);
+        r.ins.feed(&PAUSE);
+        r.ins.feed(&SPEECH);
+        r.ins.end();
+        assert_eq!(r.sink.typed(), "Hello there. and then more");
+        let prompts = r.prompts.borrow();
+        assert_eq!(prompts[0], None, "nothing typed yet: no prompt");
+        assert_eq!(prompts[1], None, "the closing decode of the first utterance");
+        assert_eq!(prompts[2].as_deref(), Some("Hello there."));
+    }
+
+    #[test]
+    fn prompt_tail_keeps_whole_words_within_the_limit() {
+        assert_eq!(prompt_tail("", 10), None);
+        assert_eq!(prompt_tail(" short ", 10).as_deref(), Some("short"));
+        assert_eq!(
+            prompt_tail("one two three four", 10).as_deref(),
+            Some("four"),
+            "\"ree four\" is cut mid-word, so its first word goes"
+        );
+        assert_eq!(prompt_tail("ab čď ěf", 5).as_deref(), Some("ěf"));
     }
 
     #[test]
@@ -516,7 +643,7 @@ mod tests {
         };
         let lens = Rc::new(RefCell::new(Vec::new()));
         let mut ins = StreamingInsertion::new(
-            Timed(rec, clock.clone(), 10, lens.clone()),
+            Timed(rec, clock.clone(), 10, lens.clone(), Default::default()),
             FakeVoiceGate(0.5),
             sink.clone(),
             clock,
