@@ -62,7 +62,9 @@ impl Clock for FakeClock {
 /// Returns scripted segment lists in order, then empty results.
 #[derive(Default)]
 pub struct FakeRecognizer {
-    script: VecDeque<Vec<Segment>>,
+    /// Each decode's segments and the language it reports detecting under "auto".
+    script: VecDeque<(Vec<Segment>, Option<&'static str>)>,
+    last_language: Option<&'static str>,
     /// (audio length, language, prompt) of each call.
     pub calls: Vec<(usize, String, Option<String>)>,
 }
@@ -72,7 +74,12 @@ impl FakeRecognizer {
         Self::default()
     }
     pub fn then(mut self, segments: Vec<Segment>) -> Self {
-        self.script.push_back(segments);
+        self.script.push_back((segments, None));
+        self
+    }
+    /// A decode that detects `language` when asked for "auto".
+    pub fn then_in(mut self, segments: Vec<Segment>, language: &'static str) -> Self {
+        self.script.push_back((segments, Some(language)));
         self
     }
 }
@@ -81,7 +88,17 @@ impl Recognizer for FakeRecognizer {
     fn recognize(&mut self, audio: &[f32], language: &str, prompt: Option<&str>) -> Vec<Segment> {
         self.calls
             .push((audio.len(), language.into(), prompt.map(Into::into)));
-        self.script.pop_front().unwrap_or_default()
+        let (segments, detected) = self.script.pop_front().unwrap_or_default();
+        self.last_language = match language {
+            "auto" | "" => detected,
+            // A fixed language as the `'static` code a recognizer reports.
+            fixed => Some(Box::leak(fixed.to_string().into_boxed_str())),
+        };
+        segments
+    }
+
+    fn last_language(&self) -> Option<&'static str> {
+        self.last_language
     }
 }
 

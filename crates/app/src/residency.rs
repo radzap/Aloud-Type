@@ -259,11 +259,12 @@ impl Residency {
 
     /// The recognizer view of this model: blocks until a model is ready.
     pub fn recognizer(&self) -> ResidentRecognizer {
-        ResidentRecognizer(self.clone())
+        ResidentRecognizer(self.clone(), None)
     }
 }
 
-pub struct ResidentRecognizer(Residency);
+/// The residency's recognizer, and the language its last decode used.
+pub struct ResidentRecognizer(Residency, Option<&'static str>);
 
 impl Recognizer for ResidentRecognizer {
     fn recognize(&mut self, audio: &[f32], language: &str, prompt: Option<&str>) -> Vec<Segment> {
@@ -276,6 +277,7 @@ impl Recognizer for ResidentRecognizer {
             }
             if st.loading.is_none() {
                 if st.load_failed {
+                    self.1 = None;
                     return Vec::new();
                 }
                 let id = st.wanted.clone();
@@ -286,11 +288,16 @@ impl Recognizer for ResidentRecognizer {
         };
         drop(st);
         let out = model.recognize(audio, language, prompt);
+        self.1 = model.last_language();
         let mut st = r.lock();
         if st.model.is_none() {
             st.model = Some((id, model));
         }
         out
+    }
+
+    fn last_language(&self) -> Option<&'static str> {
+        self.1
     }
 }
 

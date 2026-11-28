@@ -6,7 +6,7 @@ use aloud_type_core::listening::{FaultReason, Indicator, Tray};
 use aloud_type_core::power::{PowerAction, PowerEvent};
 use aloud_type_core::supervisor::{Worker, WorkerFault};
 use aloud_type_core::testing::{FakeClock, FakeKeyboard, FakeRecognizer};
-use aloud_type_core::{KeyEvent, Segment};
+use aloud_type_core::{KeyEvent, Recognizer, Segment};
 
 const CHUNK_MS: u64 = 100;
 
@@ -37,15 +37,19 @@ fn rig(script: Vec<&str>) -> Rig {
 }
 
 fn rig_with(script: Vec<&str>, config: ControllerConfig) -> Rig {
+    let mut rec = FakeRecognizer::new();
+    for s in script {
+        rec = rec.then(seg(s));
+    }
+    rig_rec(Box::new(rec), config)
+}
+
+fn rig_rec(rec: Box<dyn Recognizer>, config: ControllerConfig) -> Rig {
     let kb = FakeKeyboard::new();
     let clock = FakeClock::new();
     let cap = FakeCapture::default();
     let typed = FakeSink::default();
     let gate = FakeStartGate::default();
-    let mut rec = FakeRecognizer::new();
-    for s in script {
-        rec = rec.then(seg(s));
-    }
     let c = Controller::new(Parts {
         keyboard: kb.clone(),
         clock: clock.clone(),
@@ -54,7 +58,7 @@ fn rig_with(script: Vec<&str>, config: ControllerConfig) -> Rig {
             ..Default::default()
         },
         capture: Box::new(cap.clone()),
-        recognizer: Box::new(rec),
+        recognizer: rec,
         voice_gate: Box::new(aloud_type_core::testing::FakeVoiceGate(0.1)),
         sink: Box::new(typed.clone()),
         start_gate: Box::new(gate.clone()),
@@ -601,4 +605,48 @@ fn a_lingering_fault_keeps_polling_until_it_is_gone() {
     r.wait(2100);
     assert_eq!(r.c.indicator(), Indicator::Hidden);
     assert_eq!(r.c.poll_interval(), None);
+}
+
+/// Records the language each decode was asked for.
+struct Langs(FakeRecognizer, std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+impl Recognizer for Langs {
+    fn recognize(&mut self, a: &[f32], l: &str, p: Option<&str>) -> Vec<Segment> {
+        self.1.borrow_mut().push(l.into());
+        self.0.recognize(a, l, p)
+    }
+    fn last_language(&self) -> Option<&'static str> {
+        self.0.last_language()
+    }
+}
+
+#[test]
+fn the_next_auto_dictation_starts_in_the_language_the_last_one_locked() {
+    let mut rec = FakeRecognizer::new();
+    for _ in 0..50 {
+        rec = rec.then_in(seg("ahoj"), "sk");
+    }
+    let langs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut r = rig_rec(
+        Box::new(Langs(rec, langs.clone())),
+        ControllerConfig { chunk_ms: CHUNK_MS },
+    );
+    r.press();
+    r.clock.advance(300);
+    r.speak(4_000);
+    r.release();
+    assert!(
+        langs.borrow().iter().any(|l| l == "sk"),
+        "locked after about 3 s: {:?}",
+        langs.borrow()
+    );
+    langs.borrow_mut().clear();
+    r.press();
+    r.clock.advance(300);
+    r.speak(300);
+    assert_eq!(
+        langs.borrow().first().map(String::as_str),
+        Some("sk"),
+        "no guessing from the first fraction of a second"
+    );
+    r.release();
 }

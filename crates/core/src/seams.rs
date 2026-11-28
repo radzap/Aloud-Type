@@ -46,6 +46,11 @@ pub struct Segment {
 /// Recognizer seam: decode a window of 16 kHz mono audio.
 pub trait Recognizer {
     fn recognize(&mut self, audio: &[f32], language: &str, prompt: Option<&str>) -> Vec<Segment>;
+
+    /// Language the last decode used: the detected one when the language was "auto".
+    fn last_language(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Voice-gate seam: speech / non-speech for an audio slice.

@@ -15,6 +15,11 @@ pub trait Engine: Send {
         language: &str,
         prompt: Option<&str>,
     ) -> Result<Vec<Segment>, RecognizerError>;
+
+    /// Language the last decode used (the detected one when the language was "auto").
+    fn last_language(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// An installed GPU as identified for caching: probe results are valid for one device on one driver.
@@ -445,6 +450,10 @@ impl Recognizer for GpuFallback {
                 Vec::new()
             })
     }
+
+    fn last_language(&self) -> Option<&'static str> {
+        self.gpu.as_ref().or(self.cpu.as_ref())?.last_language()
+    }
 }
 
 // ---- probe child body ----
@@ -580,6 +589,10 @@ impl Engine for WhisperRecognizer {
         prompt: Option<&str>,
     ) -> Result<Vec<Segment>, RecognizerError> {
         WhisperRecognizer::try_recognize(self, audio, language, prompt)
+    }
+
+    fn last_language(&self) -> Option<&'static str> {
+        WhisperRecognizer::last_language(self)
     }
 }
 

@@ -109,6 +109,9 @@ impl Recognizer for SharedRec {
     fn recognize(&mut self, a: &[f32], l: &str, p: Option<&str>) -> Vec<aloud_type_core::Segment> {
         self.0.borrow_mut().recognize(a, l, p)
     }
+    fn last_language(&self) -> Option<&'static str> {
+        self.0.borrow().last_language()
+    }
 }
 /// The voice gate, recording each verdict for the Listening indicator. Quiet
 /// moments inside a sentence are kept by Streaming insertion itself.
@@ -157,6 +160,8 @@ pub struct Controller<K: Keyboard, C: Clock + Clone> {
     latched: bool,
     residency: Option<Residency>,
     setup: Option<Box<dyn SetupGate>>,
+    /// The language the last "auto" Dictation settled on: the next one starts with it.
+    last_language: Option<String>,
 }
 
 impl<K: Keyboard, C: Clock + Clone> Controller<K, C> {
@@ -178,6 +183,7 @@ impl<K: Keyboard, C: Clock + Clone> Controller<K, C> {
             latched: false,
             residency: None,
             setup: None,
+            last_language: None,
         }
     }
 
@@ -349,7 +355,8 @@ impl<K: Keyboard, C: Clock + Clone> Controller<K, C> {
                     self.clock.clone(),
                     StreamingConfig::default(),
                     &settings.language,
-                );
+                )
+                .with_language_hint(self.last_language.as_deref());
                 self.session = Some(Session {
                     insertion,
                     pending: Vec::new(),
@@ -377,7 +384,8 @@ impl<K: Keyboard, C: Clock + Clone> Controller<K, C> {
 
     fn cancel(&mut self) {
         self.capture.stop();
-        if self.session.take().is_some() {
+        if let Some(s) = self.session.take() {
+            self.remember_language(&s);
             self.monitor.end();
             self.dictation_over();
         }
@@ -491,6 +499,12 @@ impl<K: Keyboard, C: Clock + Clone> Controller<K, C> {
         }
     }
 
+    fn remember_language(&mut self, s: &Session<C>) {
+        if let Some(l) = s.insertion.detected_language() {
+            self.last_language = Some(l.into());
+        }
+    }
+
     fn finish_session(&mut self, from_monitor: bool) {
         let Some(mut s) = self.session.take() else {
             return;
@@ -506,6 +520,7 @@ impl<K: Keyboard, C: Clock + Clone> Controller<K, C> {
                 s.insertion.push(&std::mem::take(&mut s.pending));
             }
             s.insertion.end();
+            self.remember_language(&s);
             let fault = self
                 .typing_faults
                 .take()
