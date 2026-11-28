@@ -59,7 +59,7 @@ mod host {
         verbose_requested, AppPaths, ConfigFile, Event, HorizontalPosition, IndicatorStyle, Logger,
         ModelMemory, Settings, SettingsNotice, State, StdFs, VerticalPosition,
     };
-    use aloud_type_core::ipc::{Command as PipeCommand, PIPE_NAME};
+    use aloud_type_core::ipc::{Command as PipeCommand, PIPE_BASE_NAME};
     use aloud_type_core::lifecycle::LifecycleConfig;
     use aloud_type_core::listening::{FaultReason, Indicator, Tray};
     use aloud_type_core::power::{PowerAction, PowerTracker};
@@ -77,6 +77,7 @@ mod host {
     use aloud_type_platform_windows::keyboard_layout;
     use aloud_type_platform_windows::overlay::{self, OverlayHandle};
     use aloud_type_platform_windows::overlay_model::{Placement, Style};
+    use aloud_type_platform_windows::pipe_security::session_pipe_name;
     use aloud_type_platform_windows::pipe_server::PipeServer;
     use aloud_type_platform_windows::power_win::PowerWatcher;
     use aloud_type_platform_windows::settings_launcher::{ExeSpawner, SettingsLauncher};
@@ -475,9 +476,11 @@ mod host {
         // Settings window -> host (suspend/resume keys, reload, GPU re-test).
         let (pipe_tx, pipe_rx): (Sender<PipeCommand>, Receiver<PipeCommand>) = channel();
         let pipe_wake = wake.notifier();
-        let pipe = PipeServer::start(PIPE_NAME, move |c| {
-            let _ = pipe_tx.send(c);
-            pipe_wake();
+        let pipe = session_pipe_name(PIPE_BASE_NAME).and_then(|name| {
+            PipeServer::start(&name, move |c| {
+                let _ = pipe_tx.send(c);
+                pipe_wake();
+            })
         });
         if pipe.is_err() {
             logger.log(clock.now(), Event::new("pipe_unavailable"));

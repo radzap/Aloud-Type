@@ -278,7 +278,7 @@ impl App {
         let mut col = column![].spacing(6);
         if self.models.needs_setup() {
             let m = self.models.first_run_model();
-            col = col.push(text("Download a Speech model to start dictating. It is a one-time download; afterwards Aloud Type never uses the network.").size(13));
+            col = col.push(text("Download a Speech model to start dictating. It is a one-time download; afterwards Aloud Type goes online only if you press Check for updates.").size(13));
             col = col.push(
                 button(text(format!(
                     "Download {} ({})",

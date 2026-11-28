@@ -1,7 +1,10 @@
 //! Settings <-> resident process protocol (line based, over the named pipe).
 //! The resident process is the server; this module is the pure, testable part.
 
-pub const PIPE_NAME: &str = r"\\.\pipe\AloudType";
+/// Base of the pipe name. The full name adds the session id and user SID
+/// (`platform_windows::pipe_security::session_pipe_name`), so each logged-on
+/// user in each session has their own pipe.
+pub const PIPE_BASE_NAME: &str = "AloudType";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {

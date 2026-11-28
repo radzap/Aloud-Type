@@ -19,6 +19,8 @@ pub mod keyboard_layout;
 pub mod overlay;
 pub mod overlay_model;
 #[cfg(windows)]
+pub mod pipe_security;
+#[cfg(windows)]
 pub mod pipe_server;
 #[cfg(windows)]
 pub mod power_win;

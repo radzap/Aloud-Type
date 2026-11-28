@@ -7,7 +7,7 @@ from pathlib import PurePosixPath, Path
 # Crates that can talk to the network. The resident process must not link any of them.
 NETWORK_CRATES = {"ureq", "ureq-proto", "native-tls", "reqwest", "hyper", "curl", "isahc", "attohttpc",
                   "minreq", "tungstenite", "tokio-tungstenite", "surf", "rustls", "openssl", "schannel"}
-# Only the model downloader may use an HTTP client.
+# Only the model downloader and the manual update check may use an HTTP client.
 CLIENT_ALLOWED = {"crates/settings-ui/src/download.rs", "crates/settings-ui/src/update.rs"}
 CLIENT_RE = re.compile(r"\bureq\b|\breqwest\b|\bhyper::|native_tls|\bwinhttp\b|\bwininet\b|WinHttp|InternetOpen", re.I)
 SOCKET_RE = re.compile(r"TcpStream|TcpListener|UdpSocket|ToSocketAddrs|WSAStartup|\bconnect\(\s*socket")
@@ -41,7 +41,7 @@ def scan_sources(root):
             if SOCKET_RE.search(line):
                 findings.append(f"{where}: raw socket use: {line.strip()}")
             if CLIENT_RE.search(line) and rel not in CLIENT_ALLOWED:
-                findings.append(f"{where}: HTTP client outside the model downloader: {line.strip()}")
+                findings.append(f"{where}: HTTP client outside the model downloader and update check: {line.strip()}")
             for url in URL_RE.findall(line):
                 if not url.startswith(URL_ALLOWED_PREFIXES.get(rel, ())) or (UPDATE_RE.search(url) and rel not in UPDATE_ALLOWED):
                     findings.append(f"{where}: URL not on the allow list: {url}")

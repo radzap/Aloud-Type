@@ -92,8 +92,10 @@ All models are quantised [whisper.cpp](https://huggingface.co/ggerganov/whisper.
 ## Privacy
 
 - Audio is processed in memory on your computer and is never uploaded.
-- The only network access is downloading Speech models from Hugging Face, when you ask for it.
-- No accounts, telemetry or update checks. To update, download a new release.
+- The app goes online only when you ask it to:
+  - **Downloading a Speech model** fetches it from Hugging Face.
+  - **Check for updates** in Settings sends one request to GitHub for the latest release number. The request carries nothing but a generic `aloud-type` User-Agent. GitHub sees your IP address, as with any web request. The app never checks automatically.
+- No accounts and no telemetry. To update, download a new release.
 - Settings and models are stored in `%LOCALAPPDATA%\AloudType`. The installer and the portable zip share this folder, so upgrades keep your settings. The uninstaller asks before deleting it.
 
 ## Building from source

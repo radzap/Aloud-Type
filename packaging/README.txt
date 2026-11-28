@@ -2,9 +2,11 @@ Aloud Type {version}
 ====================
 
 Aloud Type turns your speech into text typed into whatever text field has focus.
-It runs fully on your computer. After you download a Speech model once, it makes no
-network calls. There are no accounts, no telemetry and no update checks; to update,
-download a new release.
+It runs fully on your computer. It goes online only when you ask it to: to download a
+Speech model (from Hugging Face), or when you press "Check for updates" in Settings,
+which asks GitHub for the latest release number and sends nothing else. It never
+checks automatically. There are no accounts and no telemetry; to update, download a
+new release.
 
 Run
 ---
