@@ -174,18 +174,15 @@ impl WhisperRecognizer {
         self.detected
     }
 
-    /// How likely each language is to be the one spoken in `audio` (one encoder pass and
-    /// one decoder step). The encoder context is the one the last decode set.
-    pub fn try_language_probs(
+    /// How likely each language is to be the one spoken in the audio of the last decode
+    /// (one encoder pass and one decoder step, at that decode's encoder size).
+    pub fn try_last_decode_language_probs(
         &mut self,
-        audio: &[f32],
     ) -> Result<Vec<(&'static str, f32)>, RecognizerError> {
-        if audio.is_empty() {
+        // The decode left its mel spectrogram and encoder size in the state.
+        if self.detected.is_none() {
             return Ok(Vec::new());
         }
-        self.state
-            .pcm_to_mel(audio, self.threads)
-            .map_err(|e| err("mel", e))?;
         let (_, probs) = self
             .state
             .lang_detect(0, self.threads)
@@ -326,8 +323,8 @@ impl Recognizer for WhisperRecognizer {
             })
     }
 
-    fn language_probs(&mut self, audio: &[f32]) -> Vec<(&'static str, f32)> {
-        self.try_language_probs(audio).unwrap_or_else(|e| {
+    fn last_decode_language_probs(&mut self) -> Vec<(&'static str, f32)> {
+        self.try_last_decode_language_probs().unwrap_or_else(|e| {
             eprintln!("recognizer: {e}");
             Vec::new()
         })

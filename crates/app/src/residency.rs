@@ -301,8 +301,9 @@ impl Recognizer for ResidentRecognizer {
             .unwrap_or_default()
     }
 
-    fn language_probs(&mut self, audio: &[f32]) -> Vec<(&'static str, f32)> {
-        self.with_model(|m| m.language_probs(audio))
+    fn last_decode_language_probs(&mut self) -> Vec<(&'static str, f32)> {
+        // A model loaded since the decode has decoded nothing and returns nothing.
+        self.with_model(|m| m.last_decode_language_probs())
             .unwrap_or_default()
     }
 }

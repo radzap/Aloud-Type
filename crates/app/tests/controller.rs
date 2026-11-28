@@ -603,8 +603,8 @@ impl Recognizer for Langs {
         self.1.borrow_mut().push(l.into());
         self.0.recognize(a, l, p)
     }
-    fn language_probs(&mut self, a: &[f32]) -> Vec<(&'static str, f32)> {
-        self.0.language_probs(a)
+    fn last_decode_language_probs(&mut self) -> Vec<(&'static str, f32)> {
+        self.0.last_decode_language_probs()
     }
 }
 
@@ -623,7 +623,11 @@ fn the_next_auto_dictation_prefers_the_language_the_last_one_was_sure_of() {
     r.clock.advance(300);
     r.speak(300);
     r.release();
-    assert_eq!(langs.borrow().first().map(String::as_str), Some("sk"));
+    assert_eq!(
+        langs.borrow()[..2],
+        ["en", "sk"],
+        "nothing known: English first, then decoded again in Slovak"
+    );
     langs.borrow_mut().clear();
     r.press();
     r.clock.advance(300);

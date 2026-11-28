@@ -111,8 +111,8 @@ impl Recognizer for SharedRec {
     fn recognize(&mut self, a: &[f32], l: &str, p: Option<&str>) -> Vec<aloud_type_core::Segment> {
         self.0.borrow_mut().recognize(a, l, p)
     }
-    fn language_probs(&mut self, a: &[f32]) -> Vec<(&'static str, f32)> {
-        self.0.borrow_mut().language_probs(a)
+    fn last_decode_language_probs(&mut self) -> Vec<(&'static str, f32)> {
+        self.0.borrow_mut().last_decode_language_probs()
     }
 }
 /// The voice gate, recording each verdict for the Listening indicator. Quiet

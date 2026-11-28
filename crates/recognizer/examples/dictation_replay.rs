@@ -53,9 +53,9 @@ impl Recognizer for Logged {
         });
         out
     }
-    fn language_probs(&mut self, a: &[f32]) -> Vec<(&'static str, f32)> {
+    fn last_decode_language_probs(&mut self) -> Vec<(&'static str, f32)> {
         if self.detect {
-            self.rec.borrow_mut().language_probs(a)
+            self.rec.borrow_mut().last_decode_language_probs()
         } else {
             Vec::new()
         }

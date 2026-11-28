@@ -140,7 +140,12 @@ fn language_probabilities_favour_the_spoken_language() {
         return;
     };
     let mut rec = WhisperRecognizer::load(&model).expect("load");
-    let probs = rec.language_probs(&support::wav("jfk.wav"));
+    assert!(
+        rec.last_decode_language_probs().is_empty(),
+        "nothing decoded yet"
+    );
+    rec.recognize(&support::wav("jfk.wav"), "de", None);
+    let probs = rec.last_decode_language_probs();
     let (best, p) = probs
         .iter()
         .copied()
@@ -150,5 +155,9 @@ fn language_probabilities_favour_the_spoken_language() {
     assert!(p > 0.9, "{p}");
     let total: f32 = probs.iter().map(|(_, p)| p).sum();
     assert!((total - 1.0).abs() < 0.01, "{total}");
-    assert!(rec.language_probs(&[]).is_empty());
+    assert_eq!(
+        rec.last_language(),
+        Some("de"),
+        "detection does not change the decode"
+    );
 }

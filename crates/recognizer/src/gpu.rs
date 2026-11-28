@@ -16,12 +16,11 @@ pub trait Engine: Send {
         prompt: Option<&str>,
     ) -> Result<Vec<Segment>, RecognizerError>;
 
-    /// How likely each language is to be the one spoken; empty when unknown.
-    fn try_language_probs(
+    /// How likely each language is to be the one spoken in the audio of the last decode;
+    /// empty when unknown.
+    fn try_last_decode_language_probs(
         &mut self,
-        audio: &[f32],
     ) -> Result<Vec<(&'static str, f32)>, RecognizerError> {
-        let _ = audio;
         Ok(Vec::new())
     }
 }
@@ -455,23 +454,21 @@ impl Recognizer for GpuFallback {
             })
     }
 
-    fn language_probs(&mut self, audio: &[f32]) -> Vec<(&'static str, f32)> {
+    /// The engine that made the last decode: the GPU while it works (a failing GPU is
+    /// dropped before the CPU decodes).
+    fn last_decode_language_probs(&mut self) -> Vec<(&'static str, f32)> {
         if let Some(gpu) = self.gpu.as_mut() {
-            match gpu.try_language_probs(audio) {
-                Ok(p) => return p,
-                Err(e) => {
-                    self.gpu = None;
-                    (self.on_gpu_error)(&e.to_string());
-                }
-            }
-        }
-        if self.cpu.is_none() {
-            self.cpu = self.load_cpu_logged();
+            return gpu.try_last_decode_language_probs().unwrap_or_else(|e| {
+                // The CPU has not decoded this audio: no detection this time.
+                self.gpu = None;
+                (self.on_gpu_error)(&e.to_string());
+                Vec::new()
+            });
         }
         let Some(cpu) = self.cpu.as_mut() else {
             return Vec::new();
         };
-        cpu.try_language_probs(audio).unwrap_or_else(|e| {
+        cpu.try_last_decode_language_probs().unwrap_or_else(|e| {
             eprintln!("recognizer: {e}");
             Vec::new()
         })
@@ -613,11 +610,10 @@ impl Engine for WhisperRecognizer {
         WhisperRecognizer::try_recognize(self, audio, language, prompt)
     }
 
-    fn try_language_probs(
+    fn try_last_decode_language_probs(
         &mut self,
-        audio: &[f32],
     ) -> Result<Vec<(&'static str, f32)>, RecognizerError> {
-        WhisperRecognizer::try_language_probs(self, audio)
+        WhisperRecognizer::try_last_decode_language_probs(self)
     }
 }
 

@@ -47,10 +47,12 @@ pub struct Segment {
 pub trait Recognizer {
     fn recognize(&mut self, audio: &[f32], language: &str, prompt: Option<&str>) -> Vec<Segment>;
 
-    /// How likely each language is to be the one spoken in `audio`, as (code, probability).
-    /// Empty when this recognizer cannot tell; decoding with "auto" then detects it.
-    fn language_probs(&mut self, audio: &[f32]) -> Vec<(&'static str, f32)> {
-        let _ = audio;
+    /// How likely each language is to be the one spoken in the audio of the last
+    /// [`Recognizer::recognize`], as (code, probability). Detecting after a decode reuses its
+    /// work and its encoder size; on its own, detection encodes at whatever size the decode
+    /// before left (the full 30 s after a load: 3.4 s instead of 0.65 s on a laptop CPU).
+    /// Empty when this recognizer cannot tell, or nothing was decoded.
+    fn last_decode_language_probs(&mut self) -> Vec<(&'static str, f32)> {
         Vec::new()
     }
 }

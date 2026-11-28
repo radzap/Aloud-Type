@@ -105,6 +105,9 @@ pub struct StreamingInsertion<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock
     fallback: bool,
     /// Slow streaming decodes in a row.
     slow_decodes: u32,
+    /// How long the decode that gave the last words took, without language detection or
+    /// the decode in the language it replaced.
+    decode_ms: Millis,
     /// Non-speech samples since the last speech in the open utterance.
     quiet_samples: usize,
     /// The tail of the most recent non-speech audio not kept in an utterance.
@@ -151,6 +154,7 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
             typed_any: false,
             fallback: false,
             slow_decodes: 0,
+            decode_ms: 0,
             quiet_samples: 0,
             preroll: Vec::new(),
             typed: String::new(),
@@ -267,9 +271,10 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
     }
 
     fn stream_decode(&mut self) {
-        let started = self.clock.now();
         let words = self.decode();
-        let took = self.clock.now().saturating_sub(started);
+        // A language check costs time at a few points of an utterance; it is not the
+        // decoder falling behind.
+        let took = self.decode_ms;
         let audio_ms = self.audio.len() as u64 / SAMPLES_PER_MS;
         if took > self.config.slow_decode_ms
             && took as f32 > audio_ms as f32 * self.config.slow_decode_share
@@ -288,14 +293,21 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
             .zip(&words)
             .take_while(|(a, b)| a == b)
             .count();
+        // Quiet audio after the words changed none of them: the last word is finished too.
+        let settled = self.quiet_samples > 0 && !words.is_empty() && words == self.previous;
         self.previous = words.clone();
-        // Hold back the last agreed word until a later decode confirms it.
-        self.type_words(&words, agreed.saturating_sub(1));
+        // Otherwise hold back the last agreed word until a later decode confirms it.
+        let upto = if settled {
+            words.len()
+        } else {
+            agreed.saturating_sub(1)
+        };
+        self.type_words(&words, upto);
     }
 
     /// Decode the whole utterance, type it all and start a fresh utterance.
     fn finish_utterance(&mut self) {
-        let words = self.decode();
+        let words = self.final_words();
         self.type_words(&words, words.len());
         self.audio.clear();
         self.language_checks = 0;
@@ -328,13 +340,19 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
         if self.audio.is_empty() || self.fault.is_some() {
             return;
         }
-        // Audio no decode has seen yet needs one; otherwise the last decode is final.
-        let words = match self.last_decode.take() {
-            Some((len, words)) if len == self.audio.len() => words,
-            _ => self.decode(),
-        };
+        let words = self.final_words();
         self.type_words(&words, words.len());
         self.audio.clear();
+    }
+
+    /// The words of the whole utterance: audio no decode has seen yet needs one; otherwise
+    /// the last decode is final (an utterance ends after quiet audio a streaming decode
+    /// already covered).
+    fn final_words(&mut self) -> Vec<String> {
+        match self.last_decode.take() {
+            Some((len, words)) if len == self.audio.len() => words,
+            _ => self.decode(),
+        }
     }
 
     fn decode(&mut self) -> Vec<String> {
@@ -345,8 +363,20 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
 
     fn decode_audio(&mut self) -> Vec<String> {
         let language = self.decode_language();
-        self.recognizer
-            .recognize(&self.audio, &language, self.prompt.as_deref())
+        let mut started = self.clock.now();
+        let mut segments =
+            self.recognizer
+                .recognize(&self.audio, &language, self.prompt.as_deref());
+        let mut ended = self.clock.now();
+        if let Some(changed) = self.detect_language(&language) {
+            started = self.clock.now();
+            segments = self
+                .recognizer
+                .recognize(&self.audio, &changed, self.prompt.as_deref());
+            ended = self.clock.now();
+        }
+        self.decode_ms = ended.saturating_sub(started);
+        segments
             .iter()
             .filter(|s| !should_drop(s, self.config.no_speech_threshold))
             .flat_map(|s| {
@@ -363,11 +393,25 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
             .collect()
     }
 
-    /// The language to decode the utterance in. With "auto" it is detected at a few
-    /// lengths of each utterance; in between, the last choice stays.
-    fn decode_language(&mut self) -> String {
+    /// The language to decode the utterance in: with "auto" the language in use, else the
+    /// user's first language, else English, the language Whisper knows best; the detection
+    /// right after the decode corrects it. Never Whisper's own "auto": it detects at the
+    /// encoder size the decode before left, the full 30 s after a load.
+    fn decode_language(&self) -> String {
         if !is_auto(&self.language) {
             return self.language.clone();
+        }
+        self.current_language
+            .clone()
+            .or_else(|| self.candidates.first().cloned())
+            .unwrap_or_else(|| "en".into())
+    }
+
+    /// With "auto", at a few lengths of each utterance: detect the language in the audio
+    /// just decoded in `decoded_in`. The language that needs decoding again, if it differs.
+    fn detect_language(&mut self, decoded_in: &str) -> Option<String> {
+        if !is_auto(&self.language) {
+            return None;
         }
         // Speech so far: the thresholds were measured after the pre-roll.
         let audio_ms =
@@ -378,20 +422,17 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
             self.config.last_language_check_ms,
         ];
         let due = checkpoints.iter().filter(|&&c| audio_ms >= c).count();
-        if due > self.language_checks {
-            self.language_checks = due;
-            let probs = self.recognizer.language_probs(&self.audio);
-            if let Some(c) = choose(self.current_language.as_deref(), &self.candidates, &probs) {
-                if c.confident {
-                    self.confirmed_language = Some(c.language.clone());
-                }
-                self.current_language = Some(c.language);
-            }
+        if due <= self.language_checks {
+            return None;
         }
-        // Nothing known yet (a recognizer that cannot detect): Whisper's own detection.
-        self.current_language
-            .clone()
-            .unwrap_or_else(|| "auto".into())
+        self.language_checks = due;
+        let probs = self.recognizer.last_decode_language_probs();
+        let c = choose(self.current_language.as_deref(), &self.candidates, &probs)?;
+        if c.confident {
+            self.confirmed_language = Some(c.language.clone());
+        }
+        self.current_language = Some(c.language.clone());
+        (c.language != decoded_in).then_some(c.language)
     }
 
     fn type_words(&mut self, words: &[String], upto: usize) {
@@ -714,7 +755,7 @@ mod tests {
 
     #[test]
     fn fallback_utterances_are_separated_by_one_space() {
-        let mut r = rig(vec!["one", "one", "one two", "three"], 1500);
+        let mut r = rig(vec!["one", "one two", "three"], 1500);
         r.ins.feed(&SPEECH);
         r.ins.feed(&SPEECH); // fallback mode
         r.ins.feed(&PAUSE);
@@ -726,7 +767,7 @@ mod tests {
 
     #[test]
     fn a_pause_ends_the_utterance_in_streaming_mode_and_types_all_of_it() {
-        let mut r = rig(vec!["hello wor", "hello world", "hello world", "next"], 10);
+        let mut r = rig(vec!["hello wor", "hello world", "next"], 10);
         r.ins.feed(&SPEECH);
         r.ins.feed(&SILENCE); // a short quiet moment stays in the audio
         assert_eq!(*r.lens.borrow(), vec![4, 8]);
@@ -736,13 +777,49 @@ mod tests {
             "hello world",
             "the pause flushes every word"
         );
-        assert_eq!(r.lens.borrow().len(), 3, "the closing decode");
+        assert_eq!(
+            r.lens.borrow().len(),
+            2,
+            "the last decode already covered the quiet moment: no closing decode"
+        );
         r.ins.feed(&SPEECH);
         assert_eq!(
-            r.lens.borrow()[3],
+            r.lens.borrow()[2],
             PAUSE.len() + 4,
             "a fresh utterance: the pause as pre-roll, and new speech only"
         );
+    }
+
+    #[test]
+    fn quiet_audio_that_changes_no_word_types_the_held_back_word_at_once() {
+        let mut r = rig(vec!["hello wor", "hello world", "hello world"], 10);
+        r.ins.feed(&SPEECH);
+        r.ins.feed(&SPEECH);
+        assert_eq!(r.sink.typed(), "", "\"hello\" agreed, but held back");
+        r.ins.feed(&SILENCE);
+        assert_eq!(
+            r.sink.typed(),
+            "hello world",
+            "before the pause ends the utterance"
+        );
+        r.ins.feed(&PAUSE);
+        assert_eq!(r.sink.typed(), "hello world");
+        assert_eq!(r.lens.borrow().len(), 3, "and no closing decode");
+    }
+
+    #[test]
+    fn quiet_audio_that_changes_a_word_still_holds_the_last_one_back() {
+        let mut r = rig(vec!["hello wor", "hello world", "hello world."], 10);
+        r.ins.feed(&SPEECH);
+        r.ins.feed(&SPEECH);
+        r.ins.feed(&SILENCE);
+        assert_eq!(
+            r.sink.typed(),
+            "",
+            "\"world\" became \"world.\": only \"hello\" agreed, and it is still held back"
+        );
+        r.ins.feed(&PAUSE);
+        assert_eq!(r.sink.typed(), "hello world.");
     }
 
     #[test]
@@ -764,7 +841,7 @@ mod tests {
 
     #[test]
     fn the_text_typed_so_far_is_the_prompt_for_the_next_utterance() {
-        let mut r = rig(vec!["Hello there.", "Hello there.", "and then more"], 10);
+        let mut r = rig(vec!["Hello there.", "and then more"], 10);
         r.ins.feed(&SPEECH);
         r.ins.feed(&PAUSE);
         r.ins.feed(&SPEECH);
@@ -772,19 +849,12 @@ mod tests {
         assert_eq!(r.sink.typed(), "Hello there. and then more");
         let prompts = r.prompts.borrow();
         assert_eq!(prompts[0], None, "nothing typed yet: no prompt");
-        assert_eq!(
-            prompts[1], None,
-            "the closing decode of the first utterance"
-        );
-        assert_eq!(prompts[2].as_deref(), Some("Hello there."));
+        assert_eq!(prompts[1].as_deref(), Some("Hello there."));
     }
 
     #[test]
     fn spaceless_scripts_are_typed_without_spaces_between_words_or_utterances() {
-        let mut r = rig(
-            vec!["你好", "你好 世界", "你好 世界", "谢谢。", "谢谢。", "Hi"],
-            10,
-        );
+        let mut r = rig(vec!["你好", "你好 世界", "谢谢。", "Hi"], 10);
         r.ins.feed(&SPEECH);
         r.ins.feed(&SPEECH);
         r.ins.feed(&PAUSE);
@@ -898,9 +968,11 @@ mod tests {
             self.1.borrow_mut().push(l.into());
             self.0.recognize(a, l, p)
         }
-        fn language_probs(&mut self, a: &[f32]) -> Vec<(&'static str, f32)> {
-            self.2.borrow_mut().push(a.len());
-            self.0.language_probs(a)
+        fn last_decode_language_probs(&mut self) -> Vec<(&'static str, f32)> {
+            if let Some((len, ..)) = self.0.calls.last() {
+                self.2.borrow_mut().push(*len);
+            }
+            self.0.last_decode_language_probs()
         }
     }
 
@@ -949,7 +1021,11 @@ mod tests {
         for _ in 0..2 {
             r.ins.feed(&MS);
         }
-        assert_eq!(*r.langs.borrow(), vec!["sk", "sk"]);
+        assert_eq!(
+            *r.langs.borrow(),
+            vec!["en", "sk", "sk"],
+            "decoded in English, detected, decoded again in Slovak; then Slovak"
+        );
         assert_eq!(
             r.ins.detected_language(),
             None,
@@ -979,7 +1055,7 @@ mod tests {
         assert_eq!(
             *r.langs.borrow(),
             vec!["sk", "sk", "sk", "sk", "sk", "sk", "sk", "en"],
-            "one misdetection is not kept for the rest of the Dictation"
+            "one misdetection is not kept for the rest of the Dictation: the next utterance is decoded in Slovak, detected as English and decoded again"
         );
         assert_eq!(r.ins.detected_language(), Some("en"));
     }
@@ -996,18 +1072,66 @@ mod tests {
         r.ins.feed(&MS);
         assert_eq!(
             *r.langs.borrow(),
-            vec!["en", "en", "en"],
-            "Slovak at 0.3 is not 1.5 times English at 0.25"
+            vec!["sk", "en", "en"],
+            "Slovak decoded again in English; then Slovak at 0.3 is not 1.5 times English at 0.25"
         );
     }
 
     #[test]
-    fn a_recognizer_that_cannot_detect_decodes_with_auto() {
-        let mut r = auto_rig(FakeRecognizer::new(), None, &[]);
+    fn with_nothing_known_the_first_decode_is_english_and_never_whispers_auto() {
+        let rec = FakeRecognizer::new().detects(vec![("sk", 0.97)]);
+        let mut r = auto_rig(rec, None, &[]);
         r.ins.feed(&MS);
         r.ins.end();
-        assert_eq!(*r.langs.borrow(), vec!["auto"]);
-        assert_eq!(r.ins.detected_language(), None);
+        assert_eq!(
+            *r.langs.borrow(),
+            vec!["en", "sk"],
+            "then decoded again in Slovak"
+        );
+        let mut r = auto_rig(FakeRecognizer::new(), None, &["sk", "en"]);
+        r.ins.feed(&MS);
+        assert_eq!(*r.langs.borrow(), vec!["sk"], "the user's first language");
+    }
+
+    #[test]
+    fn slow_language_checks_do_not_make_the_dictation_type_at_pauses() {
+        /// Fast decodes; each language check takes 1.5 s and changes the language.
+        struct SlowCheck(FakeClock, Rc<RefCell<usize>>, bool);
+        impl Recognizer for SlowCheck {
+            fn recognize(&mut self, _: &[f32], _: &str, _: Option<&str>) -> Vec<Segment> {
+                *self.1.borrow_mut() += 1;
+                self.0.advance(10);
+                seg("a b c")
+            }
+            fn last_decode_language_probs(&mut self) -> Vec<(&'static str, f32)> {
+                self.0.advance(1500);
+                self.2 = !self.2;
+                vec![(if self.2 { "sk" } else { "en" }, 0.99)]
+            }
+        }
+        let clock = FakeClock::new();
+        let decodes = Rc::new(RefCell::new(0));
+        let mut ins = StreamingInsertion::new(
+            SlowCheck(clock.clone(), decodes.clone(), false),
+            FakeVoiceGate(0.5),
+            FakeSink::default(),
+            clock,
+            StreamingConfig {
+                recheck_language_ms: 2,
+                last_language_check_ms: 3,
+                ..StreamingConfig::default()
+            },
+            "auto",
+        )
+        .with_auto_language(Some("en"), &["en".into(), "sk".into()]);
+        for _ in 0..5 {
+            ins.feed(&MS);
+        }
+        assert_eq!(
+            *decodes.borrow(),
+            3 * 2 + 2,
+            "three checks, each with a decode again in the other language, then still a decode per chunk"
+        );
     }
 
     #[test]

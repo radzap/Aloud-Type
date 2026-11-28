@@ -65,7 +65,7 @@ pub struct FakeRecognizer {
     script: VecDeque<Vec<Segment>>,
     /// Scripted language detections, in order; then none.
     detections: VecDeque<Vec<(&'static str, f32)>>,
-    /// Audio length of each language detection.
+    /// Audio length of each language detection (that of the decode before it).
     pub detect_calls: Vec<usize>,
     /// (audio length, language, prompt) of each call.
     pub calls: Vec<(usize, String, Option<String>)>,
@@ -93,8 +93,11 @@ impl Recognizer for FakeRecognizer {
         self.script.pop_front().unwrap_or_default()
     }
 
-    fn language_probs(&mut self, audio: &[f32]) -> Vec<(&'static str, f32)> {
-        self.detect_calls.push(audio.len());
+    fn last_decode_language_probs(&mut self) -> Vec<(&'static str, f32)> {
+        let Some((len, ..)) = self.calls.last() else {
+            return Vec::new();
+        };
+        self.detect_calls.push(*len);
         self.detections.pop_front().unwrap_or_default()
     }
 }
