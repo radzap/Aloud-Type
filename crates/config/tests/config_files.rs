@@ -204,6 +204,9 @@ impl Fs for Interrupting {
         StdFs.write_new(p, &b[..b.len() / 2])?; // half written, then "power loss"
         Err(io::Error::other("interrupted"))
     }
+    fn append(&self, p: &Path, b: &[u8]) -> io::Result<()> {
+        StdFs.append(p, b)
+    }
     fn rename(&self, f: &Path, t: &Path) -> io::Result<()> {
         self.renames.set(self.renames.get() + 1);
         if self.fail_on_rename {
