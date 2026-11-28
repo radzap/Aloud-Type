@@ -61,16 +61,40 @@ const FULL_AUDIO_CTX: usize = 1500;
 /// Default margin: 2.56 s. In decode_bench (tiny.en to small, 3-11 s clips) it was 2.5-9x
 /// faster than the full context with the same text; 32 and 64 frames sometimes repeated
 /// phrases or added `[BLANK_AUDIO]`.
-///
-/// CPU only. On the GPU (Vulkan, RTX 3060, small model) a shortened context made single
-/// decodes take 1.5-3.7 s instead of 0.2 s, which sends Streaming insertion into typing only
-/// at pauses; the full context kept every decode under 0.25 s (`latency_replay` example).
 pub const DEFAULT_AUDIO_CTX_MARGIN: usize = 128;
 
-/// Encoder context for `samples` of audio plus `margin` frames, capped at the full 30 s.
-/// Whisper pads every input to 30 s; a shorter context encodes only what is there.
+/// Context sizes are rounded up to a multiple of this. The Vulkan backend compiles a GPU
+/// program the first time a matrix size needs it (size class, and whether the size is a
+/// multiple of its 32/64/128 alignment); with a context of any length that happened in the
+/// middle of a Dictation, and one decode took 1.5-3.7 s instead of 0.2 s (RTX 3060, small
+/// model, `latency_replay` example), which sends Streaming insertion into typing only at
+/// pauses. Multiples of 128 are always aligned and few enough to compile in advance.
+const AUDIO_CTX_STEP: usize = 128;
+
+/// The longest audio the GPU programs are compiled for in advance: Streaming insertion
+/// decodes at most about 15 s at a time.
+const WARM_UP_MAX_SAMPLES: usize = 16_000 * 15;
+
+/// At most this many tokens per second of audio, plus [`MAX_TOKENS_BASE`]. Speech ran about
+/// 6 tokens per second (Slovak, small model). On the GPU a decode of a window ending
+/// mid-word sometimes repeated a word until Whisper's limit of 224 tokens, and its retries
+/// at higher temperatures took 6.5 s instead of 0.9 s on an Intel Iris; capped, 2.7-4.1 s
+/// with the same text.
+const MAX_TOKENS_PER_SECOND: usize = 10;
+const MAX_TOKENS_BASE: usize = 16;
+
+/// The token cap for a decode of `samples` of audio.
+pub fn max_tokens_for(samples: usize) -> usize {
+    MAX_TOKENS_BASE + samples * MAX_TOKENS_PER_SECOND / 16_000
+}
+
+/// Encoder context for `samples` of audio plus `margin` frames, rounded up to a multiple
+/// of [`AUDIO_CTX_STEP`] and capped at the full 30 s. Whisper pads every input to 30 s; a
+/// shorter context encodes only what is there.
 pub fn audio_ctx_for(samples: usize, margin: usize) -> usize {
-    (samples.div_ceil(SAMPLES_PER_FRAME) + margin).min(FULL_AUDIO_CTX)
+    (samples.div_ceil(SAMPLES_PER_FRAME) + margin)
+        .next_multiple_of(AUDIO_CTX_STEP)
+        .min(FULL_AUDIO_CTX)
 }
 
 impl WhisperRecognizer {
@@ -105,14 +129,34 @@ impl WhisperRecognizer {
         let ctx =
             WhisperContext::new_with_params(path, params).map_err(|e| err("load model", e))?;
         let state = ctx.create_state().map_err(|e| err("create state", e))?;
-        Ok(Self {
+        let mut rec = Self {
             _ctx: ctx,
             state,
             threads: threads.max(1),
             detected: None,
-            // See DEFAULT_AUDIO_CTX_MARGIN: the GPU is fastest with the full context.
-            ctx_margin: gpu_device.is_none().then_some(DEFAULT_AUDIO_CTX_MARGIN),
-        })
+            ctx_margin: Some(DEFAULT_AUDIO_CTX_MARGIN),
+        };
+        if gpu_device.is_some() {
+            rec.warm_up()?;
+        }
+        Ok(rec)
+    }
+
+    /// Decode silence at every context size a Dictation can use, so the GPU programs for
+    /// them are compiled now rather than during a Dictation (see [`AUDIO_CTX_STEP`]).
+    fn warm_up(&mut self) -> Result<(), RecognizerError> {
+        let Some(margin) = self.ctx_margin else {
+            return Ok(());
+        };
+        let last = audio_ctx_for(WARM_UP_MAX_SAMPLES, margin);
+        let mut ctx = audio_ctx_for(1, margin);
+        while ctx <= last {
+            // The longest audio that still gets this context.
+            let samples = (ctx - margin) * SAMPLES_PER_FRAME;
+            self.try_recognize(&vec![0.0; samples], "en", None)?;
+            ctx += AUDIO_CTX_STEP;
+        }
+        Ok(())
     }
 
     /// Encode only the audio's length plus `margin` frames (20 ms each) instead of a padded
@@ -172,6 +216,9 @@ impl WhisperRecognizer {
             p.set_audio_ctx(audio_ctx_for(audio.len(), m) as i32);
         }
         p.set_no_context(true);
+        // One segment, so the token cap holds for the whole decode (see MAX_TOKENS_PER_SECOND).
+        p.set_single_segment(true);
+        p.set_max_tokens(max_tokens_for(audio.len()) as i32);
         p.set_print_special(false);
         p.set_print_progress(false);
         p.set_print_realtime(false);
@@ -337,9 +384,21 @@ mod tests {
     }
 
     #[test]
-    fn audio_ctx_covers_the_audio_plus_margin_up_to_30_s() {
-        assert_eq!(audio_ctx_for(16_000, 128), 50 + 128);
-        assert_eq!(audio_ctx_for(321, 0), 2);
+    fn the_token_cap_grows_with_the_audio() {
+        assert_eq!(max_tokens_for(0), 16);
+        assert_eq!(max_tokens_for(16_000 * 4), 56);
+        assert_eq!(max_tokens_for(16_000 * 15), 166, "the longest utterance");
+    }
+
+    #[test]
+    fn audio_ctx_covers_the_audio_plus_margin_in_steps_up_to_30_s() {
+        assert_eq!(
+            audio_ctx_for(16_000, 128),
+            256,
+            "50 + 128 frames, rounded up"
+        );
+        assert_eq!(audio_ctx_for(321, 0), 128);
+        assert_eq!(audio_ctx_for(128 * 320, 0), 128, "already a multiple");
         assert_eq!(audio_ctx_for(16_000 * 29, 128), 1500);
         assert_eq!(audio_ctx_for(16_000 * 60, 0), 1500);
     }

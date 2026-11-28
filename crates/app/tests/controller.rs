@@ -609,10 +609,10 @@ impl Recognizer for Langs {
 }
 
 #[test]
-fn the_next_auto_dictation_continues_in_the_language_the_last_one_confirmed() {
+fn the_next_auto_dictation_prefers_the_language_the_last_one_was_sure_of() {
     let mut rec = FakeRecognizer::new().detects(vec![("sk", 0.97)]);
     for _ in 0..10 {
-        rec = rec.detects(vec![("pl", 0.83), ("sk", 0.01)]);
+        rec = rec.detects(vec![("en", 0.35), ("sk", 0.3)]);
     }
     let langs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let mut r = rig_rec(
@@ -632,7 +632,7 @@ fn the_next_auto_dictation_continues_in_the_language_the_last_one_confirmed() {
     assert!(!langs.borrow().is_empty());
     assert!(
         langs.borrow().iter().all(|l| l == "sk"),
-        "a weak guess (Polish at 0.83) never replaces it: {:?}",
+        "a close call (English 0.35, Slovak 0.3) goes to Slovak: {:?}",
         langs.borrow()
     );
 }

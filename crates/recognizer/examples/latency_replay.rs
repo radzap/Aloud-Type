@@ -2,7 +2,7 @@
 //! microphone delivers them, on the GPU, and prints every decode's time and when text was
 //! typed (in ms since the first chunk). `CTX=full|short` overrides the encoder context.
 //!
-//!   cargo run --release -p aloud-type-recognizer --features vulkan --example latency_replay -- //!       <model.bin> <silero.bin> <language> <gpu|cpu> <16k-mono.wav>...
+//!   cargo run --release -p aloud-type-recognizer --features vulkan --example latency_replay -- //!       <model.bin> <silero.bin> <language> <cpu|gpu|gpuN> <16k-mono.wav>...
 use aloud_type_core::streaming::{StreamingConfig, StreamingInsertion, TextSink};
 use aloud_type_core::{Clock, Millis, Recognizer, Segment};
 use aloud_type_recognizer::{SileroVoiceGate, WhisperRecognizer};
@@ -68,8 +68,14 @@ impl TextSink for Sink {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let gpu = (a[4] == "gpu").then_some(0);
+    // "gpu" is Vulkan device 0, "gpu1" device 1, ...; "cpu" none.
+    let gpu = a[4].strip_prefix("gpu").map(|n| n.parse().unwrap_or(0));
+    let loading = Instant::now();
     let rec = WhisperRecognizer::load_on(Path::new(&a[1]), 4, gpu).expect("load model");
+    println!(
+        "model load (with GPU warm-up): {} ms",
+        loading.elapsed().as_millis()
+    );
     let mut audio = vec![0.0f32; 8_000];
     for wav in &a[5..] {
         audio.extend(read_wav(wav));
@@ -97,13 +103,21 @@ fn main() {
         StreamingConfig::default(),
         &a[3],
     );
-    for (k, chunk) in audio.chunks(9_600).enumerate() {
-        // The microphone delivers a chunk once it has been spoken.
-        let due = Duration::from_millis(((k + 1) * 600) as u64);
-        if let Some(wait) = due.checked_sub(start.elapsed()) {
-            std::thread::sleep(wait);
+    // Like the controller: every chunk spoken by now is pushed, then one decode covers
+    // them all, so a slow decoder catches up instead of decoding each chunk on its own.
+    let chunks: Vec<&[f32]> = audio.chunks(9_600).collect();
+    let mut next = 0;
+    while next < chunks.len() {
+        let spoken = (start.elapsed().as_millis() / 600) as usize;
+        if spoken <= next {
+            std::thread::sleep(Duration::from_millis(((next + 1) * 600) as u64) - start.elapsed());
+            continue;
         }
-        ins.feed(chunk);
+        while next < spoken.min(chunks.len()) {
+            ins.push(chunks[next]);
+            next += 1;
+        }
+        ins.decode_pending();
     }
     ins.end();
     let d = decodes.borrow();
