@@ -4,6 +4,7 @@ use crate::ipc::PipeClient;
 use crate::items::{
     ItemsSession, LoginItem, MicLister, MicOption, LANGUAGES, RELEASES_URL, SOURCE_URL, VERSION,
 };
+use crate::update::UpdateStatus;
 use aloud_type_config::{
     ConfigFile, Gpu, HorizontalPosition, IndicatorStyle, Language, ModelMemory, Settings, State,
     VerticalPosition,
@@ -12,7 +13,6 @@ use iced::alignment::Vertical::Center;
 use iced::widget::{button, checkbox, column, container, pick_list, row, space, text, toggler};
 use iced::Length::Fill;
 use iced::{font, Element, Font};
-use crate::update::UpdateStatus;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -268,9 +268,16 @@ impl<L: LoginItem, M: MicLister> ItemsPanel<L, M> {
         ]
         .spacing(10);
         let checking = self.update == UpdateStatus::Checking;
-        let mut check = row![button(text(if checking { "Checking..." } else { "Check for updates" }).size(13))
-            .style(button::secondary)
-            .on_press_maybe((!checking).then_some(ItemsMsg::CheckUpdate))]
+        let mut check = row![button(
+            text(if checking {
+                "Checking..."
+            } else {
+                "Check for updates"
+            })
+            .size(13)
+        )
+        .style(button::secondary)
+        .on_press_maybe((!checking).then_some(ItemsMsg::CheckUpdate))]
         .spacing(8)
         .align_y(Center);
         match &self.update {

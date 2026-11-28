@@ -3,6 +3,8 @@
 //!   cargo run --release -p aloud-type-recognizer --example decode_bench -- <model.bin> <16k-mono-16bit.wav> [threads...]
 //!
 //! Prints the transcript and the time of each decode for each thread count.
+//! `CTX_MARGINS=full,64,128` compares encoder-context margins (frames of 20 ms) on
+//! 3 s, 6 s and full-length prefixes of the clip instead.
 use aloud_type_recognizer::WhisperRecognizer;
 use std::path::Path;
 use std::time::Instant;
@@ -37,6 +39,31 @@ fn main() {
         )]
     };
     let audio = read_wav(wav);
+    if let Ok(margins) = std::env::var("CTX_MARGINS") {
+        let t = threads[0];
+        let mut r = WhisperRecognizer::load_with_threads(Path::new(model), t).expect("load");
+        for secs in [3usize, 6, usize::MAX] {
+            let clip = &audio[..audio.len().min(secs.saturating_mul(16_000))];
+            println!("clip {:.1} s, threads {t}", clip.len() as f32 / 16000.0);
+            for m in margins.split(',') {
+                r.set_audio_ctx_margin(m.parse().ok());
+                let mut times = Vec::new();
+                let mut text = String::new();
+                for _ in 0..4 {
+                    let s = Instant::now();
+                    let segs = r.try_recognize(clip, "en", None).expect("decode");
+                    times.push(s.elapsed().as_millis());
+                    text = segs
+                        .iter()
+                        .map(|s| s.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                }
+                println!("  margin {m:>4}: {times:?} ms  | {text}");
+            }
+        }
+        return;
+    }
     println!("audio {:.1} s", audio.len() as f32 / 16000.0);
     for t in threads {
         let mut r = WhisperRecognizer::load_with_threads(Path::new(model), t).expect("load");

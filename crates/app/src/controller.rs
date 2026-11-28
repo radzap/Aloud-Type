@@ -82,9 +82,7 @@ pub struct ControllerConfig {
 
 impl Default for ControllerConfig {
     fn default() -> Self {
-        Self {
-            chunk_ms: 600,
-        }
+        Self { chunk_ms: 600 }
     }
 }
 

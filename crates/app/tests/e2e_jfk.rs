@@ -69,7 +69,14 @@ const EXPECTED: &str =
 
 /// Hold the Dictation key while `audio` plays in 100 ms packets, then release.
 /// Returns what was typed before the release, after it, and when text first appeared.
-fn dictate(audio: &[f32]) -> Option<(String, String, (std::time::Duration, u64), std::time::Duration)> {
+fn dictate(
+    audio: &[f32],
+) -> Option<(
+    String,
+    String,
+    (std::time::Duration, u64),
+    std::time::Duration,
+)> {
     let (Some(m), Some(v)) = (model(pins::BASE_MODEL_FILE), model(pins::VAD_MODEL_FILE)) else {
         return None;
     };

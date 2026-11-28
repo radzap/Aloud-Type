@@ -9,3 +9,7 @@ license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
 aloud-type-core = { path = "crates/core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

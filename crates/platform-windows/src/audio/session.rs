@@ -253,7 +253,11 @@ mod tests {
         b.feed().push_native(&vec![0.5; 4800 * 2], 48_000, 2); // 100 ms
         let samples = c.read();
         // 100 ms at 16 kHz, less the ~2 ms the resampler's filter waits for.
-        assert!((1560..=1600).contains(&samples.len()), "got {}", samples.len());
+        assert!(
+            (1560..=1600).contains(&samples.len()),
+            "got {}",
+            samples.len()
+        );
         assert!(c.level() > 0.9);
         assert!(c.read().is_empty());
         b.feed().push_native(&vec![0.0; 4800 * 2], 48_000, 2);

@@ -28,12 +28,7 @@ struct Rig {
 }
 
 fn rig(script: Vec<&str>) -> Rig {
-    rig_with(
-        script,
-        ControllerConfig {
-            chunk_ms: CHUNK_MS,
-        },
-    )
+    rig_with(script, ControllerConfig { chunk_ms: CHUNK_MS })
 }
 
 fn rig_with(script: Vec<&str>, config: ControllerConfig) -> Rig {
@@ -372,9 +367,7 @@ fn a_brief_non_speech_verdict_inside_speech_does_not_cut_a_hole_in_the_audio() {
         start_gate: Box::new(FakeStartGate::default()),
         typing_faults: Box::new(sink),
         settings: Box::new(DictationSettings::default),
-        config: ControllerConfig {
-            chunk_ms: CHUNK_MS,
-        },
+        config: ControllerConfig { chunk_ms: CHUNK_MS },
     });
     kb.press(KeyEvent::DictationKeyDown);
     c.step();
@@ -424,9 +417,7 @@ fn a_decode_longer_than_the_stall_limit_is_not_a_disconnected_microphone() {
         start_gate: Box::new(FakeStartGate::default()),
         typing_faults: Box::new(sink),
         settings: Box::new(DictationSettings::default),
-        config: ControllerConfig {
-            chunk_ms: CHUNK_MS,
-        },
+        config: ControllerConfig { chunk_ms: CHUNK_MS },
     });
     kb.press(KeyEvent::DictationKeyDown);
     c.step();
@@ -467,9 +458,7 @@ fn a_microphone_that_stops_delivering_during_a_slow_decode_is_still_caught() {
         start_gate: Box::new(FakeStartGate::default()),
         typing_faults: Box::new(sink),
         settings: Box::new(DictationSettings::default),
-        config: ControllerConfig {
-            chunk_ms: CHUNK_MS,
-        },
+        config: ControllerConfig { chunk_ms: CHUNK_MS },
     });
     kb.press(KeyEvent::DictationKeyDown);
     c.step();

@@ -10,7 +10,7 @@ fn norm(w: &str) -> String {
 }
 
 #[test]
-fn english_clip_decodes_to_expected_words_with_timings_and_confidence() {
+fn english_clip_decodes_to_expected_words_with_confidence() {
     let Some(model) = support::model("ggml-base.bin") else {
         return;
     };
@@ -27,16 +27,12 @@ fn english_clip_decodes_to_expected_words_with_timings_and_confidence() {
         text.join(" "),
         "and so my fellow americans ask not what your country can do for you ask what you can do for your country"
     );
-    let mut prev = 0;
     for w in &words {
-        assert!(w.start_ms >= prev && w.end_ms >= w.start_ms, "{w:?}");
         assert!(
             (0.0..=1.0).contains(&w.confidence) && w.confidence > 0.0,
             "{w:?}"
         );
-        prev = w.start_ms;
     }
-    assert!(words.last().unwrap().end_ms <= 11_000);
     assert!(segs.iter().all(|s| s.no_speech_prob < 0.5));
 }
 

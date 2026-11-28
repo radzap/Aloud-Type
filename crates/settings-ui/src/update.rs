@@ -16,7 +16,11 @@ pub enum UpdateStatus {
 /// `tag_name` from the GitHub release JSON (the one field we need).
 pub fn parse_tag(json: &str) -> Option<String> {
     let rest = &json[json.find("\"tag_name\"")? + "\"tag_name\"".len()..];
-    let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let rest = rest
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
     Some(rest[..rest.find('"')?].to_string())
 }
 

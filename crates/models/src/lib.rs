@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 /// One downloadable Speech model (quantised ggml Whisper, MIT licence).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,8 +152,21 @@ pub fn model_path(dir: &Path, m: &ModelInfo) -> PathBuf {
     dir.join(m.file)
 }
 
+/// A file's size and modification time: when neither changed, neither did the file.
+pub type FileStamp = (u64, SystemTime);
+
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// Files this process already hashed, with their stamp at that time.
+static VERIFIED: Mutex<Vec<(PathBuf, FileStamp)>> = Mutex::new(Vec::new());
+
 /// Full verification (size, then SHA-256). The resident process loads a model
-/// only from a path returned here.
+/// only from a path returned here. A file is hashed once per process and again
+/// only when its size or modification time changes, so reloading after
+/// "Unload when idle" does not re-read hundreds of MB.
 pub fn verified_path(dir: &Path, m: &ModelInfo) -> Result<PathBuf, VerifyError> {
     let p = model_path(dir, m);
     let meta = std::fs::metadata(&p).map_err(|e| match e.kind() {
@@ -164,8 +179,19 @@ pub fn verified_path(dir: &Path, m: &ModelInfo) -> Result<PathBuf, VerifyError> 
             found: meta.len(),
         });
     }
+    let stamp = meta.modified().ok().map(|t| (meta.len(), t));
+    let mut cache = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+    if stamp.is_some_and(|s| cache.iter().any(|(q, t)| *q == p && *t == s)) {
+        return Ok(p);
+    }
+    cache.retain(|(q, _)| *q != p);
     match sha256_file(&p) {
-        Ok(h) if h.eq_ignore_ascii_case(m.sha256) => Ok(p),
+        Ok(h) if h.eq_ignore_ascii_case(m.sha256) => {
+            if let Some(s) = stamp {
+                cache.push((p.clone(), s));
+            }
+            Ok(p)
+        }
         Ok(_) => Err(VerifyError::WrongChecksum),
         Err(e) => Err(VerifyError::Io(e)),
     }
@@ -261,6 +287,27 @@ mod tests {
         std::fs::write(d.path().join("ggml-t.bin"), b"hellp").unwrap();
         assert!(matches!(
             verified_path(d.path(), &m),
+            Err(VerifyError::WrongChecksum)
+        ));
+    }
+
+    #[test]
+    fn a_verified_file_changed_in_place_is_hashed_again() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ggml-t.bin");
+        std::fs::write(&p, b"hello").unwrap();
+        assert!(verified_path(d.path(), &tiny()).is_ok());
+        assert!(verified_path(d.path(), &tiny()).is_ok(), "cached");
+        std::fs::write(&p, b"hellp").unwrap();
+        let later = SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert!(matches!(
+            verified_path(d.path(), &tiny()),
             Err(VerifyError::WrongChecksum)
         ));
     }

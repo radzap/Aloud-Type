@@ -52,6 +52,21 @@ pub struct WhisperRecognizer {
     state: WhisperState,
     threads: usize,
     detected: Option<&'static str>,
+    ctx_margin: Option<usize>,
+}
+
+/// Encoder frames per 16 kHz sample: Whisper's encoder sees 1500 frames for 30 s.
+const SAMPLES_PER_FRAME: usize = 320;
+const FULL_AUDIO_CTX: usize = 1500;
+/// Default margin: 2.56 s. In decode_bench (tiny.en to small, 3-11 s clips) it was 2.5-9x
+/// faster than the full context with the same text; 32 and 64 frames sometimes repeated
+/// phrases or added `[BLANK_AUDIO]`.
+pub const DEFAULT_AUDIO_CTX_MARGIN: usize = 128;
+
+/// Encoder context for `samples` of audio plus `margin` frames, capped at the full 30 s.
+/// Whisper pads every input to 30 s; a shorter context encodes only what is there.
+pub fn audio_ctx_for(samples: usize, margin: usize) -> usize {
+    (samples.div_ceil(SAMPLES_PER_FRAME) + margin).min(FULL_AUDIO_CTX)
 }
 
 impl WhisperRecognizer {
@@ -91,7 +106,14 @@ impl WhisperRecognizer {
             state,
             threads: threads.max(1),
             detected: None,
+            ctx_margin: Some(DEFAULT_AUDIO_CTX_MARGIN),
         })
+    }
+
+    /// Encode only the audio's length plus `margin` frames (20 ms each) instead of a padded
+    /// 30 s; `None` encodes the full 30 s.
+    pub fn set_audio_ctx_margin(&mut self, margin: Option<usize>) {
+        self.ctx_margin = margin;
     }
 
     pub fn threads(&self) -> usize {
@@ -116,7 +138,11 @@ impl WhisperRecognizer {
         } else {
             language
         }));
-        p.set_token_timestamps(true);
+        // Token timestamps are off: nothing reads word timings, so `Word::start_ms`/`end_ms`
+        // stay 0. Token probabilities (word confidence) do not need them.
+        if let Some(m) = self.ctx_margin {
+            p.set_audio_ctx(audio_ctx_for(audio.len(), m) as i32);
+        }
         p.set_no_context(true);
         p.set_print_special(false);
         p.set_print_progress(false);
@@ -273,6 +299,14 @@ mod tests {
             .map(|&c| decode_threads(c))
             .collect();
         assert_eq!(got, [1, 1, 2, 3, 4, 4, 4, 4]);
+    }
+
+    #[test]
+    fn audio_ctx_covers_the_audio_plus_margin_up_to_30_s() {
+        assert_eq!(audio_ctx_for(16_000, 128), 50 + 128);
+        assert_eq!(audio_ctx_for(321, 0), 2);
+        assert_eq!(audio_ctx_for(16_000 * 29, 128), 1500);
+        assert_eq!(audio_ctx_for(16_000 * 60, 0), 1500);
     }
 
     fn piece(bytes: &[u8], start_ms: Millis) -> TokenPiece<'_> {

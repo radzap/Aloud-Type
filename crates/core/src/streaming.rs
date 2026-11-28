@@ -635,7 +635,11 @@ mod tests {
         r.ins.feed(&SILENCE); // a short quiet moment stays in the audio
         assert_eq!(*r.lens.borrow(), vec![4, 8]);
         r.ins.feed(&PAUSE);
-        assert_eq!(r.sink.typed(), "hello world", "the pause flushes every word");
+        assert_eq!(
+            r.sink.typed(),
+            "hello world",
+            "the pause flushes every word"
+        );
         assert_eq!(r.lens.borrow().len(), 3, "the closing decode");
         r.ins.feed(&SPEECH);
         assert_eq!(
@@ -672,13 +676,19 @@ mod tests {
         assert_eq!(r.sink.typed(), "Hello there. and then more");
         let prompts = r.prompts.borrow();
         assert_eq!(prompts[0], None, "nothing typed yet: no prompt");
-        assert_eq!(prompts[1], None, "the closing decode of the first utterance");
+        assert_eq!(
+            prompts[1], None,
+            "the closing decode of the first utterance"
+        );
         assert_eq!(prompts[2].as_deref(), Some("Hello there."));
     }
 
     #[test]
     fn spaceless_scripts_are_typed_without_spaces_between_words_or_utterances() {
-        let mut r = rig(vec!["你好", "你好 世界", "你好 世界", "谢谢。", "谢谢。", "Hi"], 10);
+        let mut r = rig(
+            vec!["你好", "你好 世界", "你好 世界", "谢谢。", "谢谢。", "Hi"],
+            10,
+        );
         r.ins.feed(&SPEECH);
         r.ins.feed(&SPEECH);
         r.ins.feed(&PAUSE);

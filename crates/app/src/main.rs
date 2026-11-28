@@ -165,16 +165,38 @@ mod host {
 
     /// The voice gate model is found on first use, so a missing file never
     /// stops the app from running; until it is found everything counts as speech.
+    /// A file that fails to verify or load is not retried until it changes.
     struct LazyGate {
-        find: Box<dyn Fn() -> Option<PathBuf>>,
+        models_dir: PathBuf,
         gate: Option<SileroVoiceGate>,
+        failed: Option<aloud_type_models::FileStamp>,
+    }
+    impl LazyGate {
+        fn new(models_dir: PathBuf) -> Self {
+            Self {
+                models_dir,
+                gate: None,
+                failed: None,
+            }
+        }
+        fn try_load(&mut self) {
+            use aloud_type_models::{file_stamp, model_path, verified_path, VAD_MODEL};
+            let stamp = file_stamp(&model_path(&self.models_dir, &VAD_MODEL));
+            if stamp.is_none() || stamp == self.failed {
+                return;
+            }
+            self.gate = verified_path(&self.models_dir, &VAD_MODEL)
+                .ok()
+                .and_then(|p| SileroVoiceGate::load(&p).ok());
+            if self.gate.is_none() {
+                self.failed = stamp;
+            }
+        }
     }
     impl VoiceGate for LazyGate {
         fn is_speech(&mut self, a: &[f32]) -> bool {
             if self.gate.is_none() {
-                if let Some(p) = (self.find)() {
-                    self.gate = SileroVoiceGate::load(&p).ok();
-                }
+                self.try_load();
             }
             match self.gate.as_mut() {
                 Some(g) => g.is_speech(a),
@@ -526,12 +548,6 @@ mod host {
         settings_host.reload(); // key, style, placement, memory, model from the file
         let dictation = settings_host.dictation_settings();
 
-        let find_vad = {
-            let dir = models_dir.clone();
-            Box::new(move || {
-                aloud_type_models::verified_path(&dir, &aloud_type_models::VAD_MODEL).ok()
-            })
-        };
         let mut c = Controller::new(Parts {
             keyboard: SharedHook(hook.clone()),
             clock,
@@ -541,10 +557,7 @@ mod host {
                 Box::new(WinRegistry),
             ))),
             recognizer: Box::new(residency.recognizer()),
-            voice_gate: Box::new(LazyGate {
-                find: find_vad,
-                gate: None,
-            }),
+            voice_gate: Box::new(LazyGate::new(models_dir.clone())),
             sink: Box::new(sink),
             start_gate: Box::new(ElevatedGate),
             typing_faults: Box::new(SlotFaults(fault_slot)),
