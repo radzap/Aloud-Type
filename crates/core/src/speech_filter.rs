@@ -26,15 +26,35 @@ fn normalize(text: &str) -> String {
         .to_lowercase()
 }
 
+/// A blocklisted phrase is dropped only with this much doubt that it is speech:
+/// the voice gate keeps silence from the recognizer, so a confident "Thank you."
+/// is usually the speaker saying it.
+const HALLUCINATION_NO_SPEECH: f32 = 0.3;
+/// ... or when its least confident word is below this.
+const HALLUCINATION_CONFIDENCE: f32 = 0.5;
+
 /// True if the segment should be dropped.
 pub fn should_drop(segment: &Segment, no_speech_threshold: f32) -> bool {
     segment.no_speech_prob >= no_speech_threshold
-        || HALLUCINATIONS.contains(&normalize(&segment.text).as_str())
+        || (HALLUCINATIONS.contains(&normalize(&segment.text).as_str()) && doubtful(segment))
+}
+
+/// Without word confidences there is nothing to vouch for the segment.
+fn doubtful(segment: &Segment) -> bool {
+    let weakest = segment
+        .words
+        .iter()
+        .map(|w| w.confidence)
+        .fold(None, |m: Option<f32>, c| Some(m.map_or(c, |m| m.min(c))));
+    segment.no_speech_prob >= HALLUCINATION_NO_SPEECH
+        || weakest.is_none_or(|c| c < HALLUCINATION_CONFIDENCE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::seams::Word;
 
     fn s(text: &str, p: f32) -> Segment {
         Segment {
@@ -44,10 +64,43 @@ mod tests {
         }
     }
 
+    /// A segment whose every word has confidence `c`.
+    fn sw(text: &str, p: f32, c: f32) -> Segment {
+        Segment {
+            words: text
+                .split_whitespace()
+                .map(|w| Word {
+                    text: w.into(),
+                    start_ms: 0,
+                    end_ms: 0,
+                    confidence: c,
+                })
+                .collect(),
+            ..s(text, p)
+        }
+    }
+
     #[test]
     fn drops_blocklisted_text_ignoring_case_and_punctuation() {
         assert!(should_drop(&s(" [BLANK_AUDIO] ", 0.0), 0.6));
         assert!(should_drop(&s("Thank you.", 0.0), 0.6));
+    }
+
+    #[test]
+    fn keeps_a_blocklisted_phrase_the_recognizer_is_sure_was_spoken() {
+        assert!(!should_drop(&sw("Thank you.", 0.05, 0.9), 0.6));
+        assert!(!should_drop(&sw("Bye.", 0.1, 0.8), 0.6));
+    }
+
+    #[test]
+    fn drops_a_blocklisted_phrase_with_doubt_about_it() {
+        assert!(
+            should_drop(&sw("Thank you.", 0.35, 0.9), 0.6),
+            "elevated no-speech probability"
+        );
+        let mut seg = sw("Thank you.", 0.05, 0.9);
+        seg.words[1].confidence = 0.3;
+        assert!(should_drop(&seg, 0.6), "one unsure word");
     }
 
     #[test]

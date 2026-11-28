@@ -67,10 +67,11 @@ fn norm(s: &str) -> String {
 const EXPECTED: &str =
     "and so my fellow americans ask not what your country can do for you ask what you can do for your country";
 
-#[test]
-fn holding_the_key_while_the_jfk_clip_plays_types_it_streaming_and_flushes_on_release() {
+/// Hold the Dictation key while `audio` plays in 100 ms packets, then release.
+/// Returns what was typed before the release, after it, and when text first appeared.
+fn dictate(audio: &[f32]) -> Option<(String, String, (std::time::Duration, u64), std::time::Duration)> {
     let (Some(m), Some(v)) = (model(pins::BASE_MODEL_FILE), model(pins::VAD_MODEL_FILE)) else {
-        return;
+        return None;
     };
     let (kb, clock, cap, sink) = (
         FakeKeyboard::new(),
@@ -103,11 +104,10 @@ fn holding_the_key_while_the_jfk_clip_plays_types_it_streaming_and_flushes_on_re
     c.step();
     assert!(cap.is_open());
 
-    let audio = wav();
     let t0 = Instant::now();
     let mut first_text_at = None;
     for packet in audio.chunks(1600) {
-        // 100 ms of speech per tick
+        // 100 ms of audio per tick
         clock.advance(100);
         cap.push(packet);
         c.step();
@@ -116,30 +116,91 @@ fn holding_the_key_while_the_jfk_clip_plays_types_it_streaming_and_flushes_on_re
         }
     }
     let before_release = sink.text();
-    assert!(
-        !before_release.is_empty(),
-        "words were typed while the key was still held"
-    );
-    assert!(!before_release.starts_with(' '));
 
     let release_at = Instant::now();
     kb.press(KeyEvent::DictationKeyUp);
     c.step();
     let flush = release_at.elapsed();
+    assert!(!cap.is_open());
+    assert_eq!(c.indicator(), Indicator::Hidden);
+    Some((
+        before_release,
+        sink.text(),
+        first_text_at.expect("text appeared"),
+        flush,
+    ))
+}
 
-    let typed = sink.text();
-    assert_eq!(norm(&typed), EXPECTED);
+fn assert_clean_spacing(typed: &str) {
     assert!(
         !typed.starts_with(' ') && !typed.ends_with(' '),
         "no stray spaces: {typed:?}"
     );
     assert!(!typed.contains("  "), "single spaces: {typed:?}");
-    assert!(!cap.is_open());
-    assert_eq!(c.indicator(), Indicator::Hidden);
+}
 
-    let (wall, audio_ms) = first_text_at.expect("text appeared");
+#[test]
+fn holding_the_key_while_the_jfk_clip_plays_types_it_streaming_and_flushes_on_release() {
+    let t0 = Instant::now();
+    let Some((before_release, typed, (wall, audio_ms), flush)) = dictate(&wav()) else {
+        return;
+    };
+    assert!(
+        !before_release.is_empty(),
+        "words were typed while the key was still held"
+    );
+    assert!(!before_release.starts_with(' '));
+    assert_eq!(norm(&typed), EXPECTED);
+    assert_clean_spacing(&typed);
     eprintln!(
         "LATENCY first text after {audio_ms} ms of audio (wall {wall:?} incl. all decodes so far); flush on release took {flush:?}; total wall {:?}",
         t0.elapsed()
     );
+}
+
+/// The clip with silence in front of it (not a whole number of chunks) and
+/// every natural pause stretched to 2 s: the first word after each silence
+/// must not be clipped, and the pauses split it into separate utterances.
+#[test]
+fn leading_silence_and_long_pauses_lose_no_words() {
+    let clip = wav();
+    // Natural pauses: runs of 50 ms windows at least 500 ms long whose RMS is
+    // well below the clip's.
+    let win = 800;
+    let rms: Vec<f32> = clip
+        .chunks(win)
+        .map(|w| (w.iter().map(|s| s * s).sum::<f32>() / w.len() as f32).sqrt())
+        .collect();
+    let loud = rms.iter().cloned().fold(0.0, f32::max);
+    let mut cuts = Vec::new();
+    let mut run = 0;
+    for (i, &r) in rms.iter().enumerate() {
+        if r < loud * 0.05 {
+            run += 1;
+        } else {
+            if run >= 10 && i > run {
+                cuts.push((i - run / 2) * win); // the middle of the quiet run
+            }
+            run = 0;
+        }
+    }
+    assert!(!cuts.is_empty(), "the clip has pauses to stretch");
+    let mut audio = vec![0.0; 1300 * 16];
+    let mut from = 0;
+    for &cut in &cuts {
+        audio.extend_from_slice(&clip[from..cut]);
+        audio.extend(std::iter::repeat_n(0.0, 2000 * 16));
+        from = cut;
+    }
+    audio.extend_from_slice(&clip[from..]);
+
+    let Some((_, typed, _, _)) = dictate(&audio) else {
+        return;
+    };
+    eprintln!(
+        "stretched pauses at {:?} s: {typed:?}",
+        cuts.iter().map(|c| *c as f32 / 16000.0).collect::<Vec<_>>()
+    );
+    assert_eq!(norm(&typed), EXPECTED);
+    assert_clean_spacing(&typed);
 }

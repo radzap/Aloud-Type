@@ -35,6 +35,8 @@ pub struct StreamingConfig {
     pub pause_ms: Millis,
     /// This much of the non-speech audio just before speech is kept and put in
     /// front of it, so a word the voice gate only caught late is not clipped.
+    /// Silero often misses a word's onset for longer than one chunk: with 400 or
+    /// 600 ms, "ask not" after a pause in the jfk clip decoded as "As not".
     pub preroll_ms: Millis,
     /// Up to this many characters of the text already typed are given to the
     /// recognizer as context for the next utterance.
@@ -56,7 +58,7 @@ impl Default for StreamingConfig {
         Self {
             slow_decode_ms: 1000,
             pause_ms: 700,
-            preroll_ms: 400,
+            preroll_ms: 1000,
             prompt_chars: 200,
             no_speech_threshold: 0.6,
             max_utterance_samples: 15_000 * SAMPLES_PER_MS as usize,
@@ -357,12 +359,17 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
         if upto <= self.typed_words {
             return;
         }
-        let chunk = words[self.typed_words..upto].join(" ");
-        let text = if self.typed_any {
-            format!(" {chunk}")
-        } else {
-            chunk
-        };
+        let mut text = String::new();
+        let mut last = self.typed.chars().last();
+        for w in &words[self.typed_words..upto] {
+            if let (Some(prev), Some(next)) = (last, w.chars().next()) {
+                if needs_space(prev, next) {
+                    text.push(' ');
+                }
+            }
+            text.push_str(w);
+            last = w.chars().last().or(last);
+        }
         self.sink.type_text(&text);
         self.typed.push_str(&text);
         self.typed_any = true;
@@ -372,6 +379,29 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
 
 fn is_auto(language: &str) -> bool {
     language.is_empty() || language == "auto"
+}
+
+/// Words are separated by a space, except where either side is in a script
+/// written without spaces (Chinese, Japanese, Thai and the like).
+fn needs_space(prev: char, next: char) -> bool {
+    !(spaceless(prev) || spaceless(next))
+}
+
+fn spaceless(c: char) -> bool {
+    matches!(c as u32,
+        0x0E00..=0x0EFF // Thai, Lao
+        | 0x1000..=0x109F // Myanmar
+        | 0x1780..=0x17FF // Khmer
+        | 0x2E80..=0x2FDF // CJK radicals
+        | 0x3000..=0x303F // CJK punctuation
+        | 0x3040..=0x30FF // Hiragana, Katakana
+        | 0x3100..=0x312F // Bopomofo
+        | 0x31F0..=0x31FF // Katakana extensions
+        | 0x3400..=0x4DBF // CJK extension A
+        | 0x4E00..=0x9FFF // CJK unified ideographs
+        | 0xF900..=0xFAFF // CJK compatibility ideographs
+        | 0xFF00..=0xFFEF // Full-width forms
+        | 0x20000..=0x2FFFF) // CJK extensions B+
 }
 
 /// The last `max_chars` characters of `typed`, starting at a word boundary.
@@ -482,8 +512,8 @@ mod tests {
     const SILENCE: [f32; 4] = [0.0; 4];
     /// Non-speech as long as the default pause (700 ms).
     static PAUSE: [f32; 11_200] = [0.0; 11_200];
-    /// The default pre-roll (400 ms) in samples.
-    const PREROLL: usize = 6_400;
+    /// The default pre-roll (1 s) in samples.
+    const PREROLL: usize = 16_000;
 
     #[test]
     fn types_only_words_two_decodes_agree_on_and_holds_back_the_last() {
@@ -610,15 +640,15 @@ mod tests {
         r.ins.feed(&SPEECH);
         assert_eq!(
             r.lens.borrow()[3],
-            PREROLL + 4,
-            "a fresh utterance: pre-roll and new speech only"
+            PAUSE.len() + 4,
+            "a fresh utterance: the pause as pre-roll, and new speech only"
         );
     }
 
     #[test]
     fn speech_gets_the_audio_just_before_it_as_preroll() {
         let mut r = rig(vec!["hello"], 10);
-        r.ins.feed(&[0.0; 9_600]); // a whole 600 ms chunk the gate called non-speech
+        r.ins.feed(&vec![0.0; 20_000]); // more non-speech than the pre-roll keeps
         assert!(r.lens.borrow().is_empty());
         r.ins.feed(&SPEECH);
         assert_eq!(*r.lens.borrow(), vec![PREROLL + 4]);
@@ -644,6 +674,21 @@ mod tests {
         assert_eq!(prompts[0], None, "nothing typed yet: no prompt");
         assert_eq!(prompts[1], None, "the closing decode of the first utterance");
         assert_eq!(prompts[2].as_deref(), Some("Hello there."));
+    }
+
+    #[test]
+    fn spaceless_scripts_are_typed_without_spaces_between_words_or_utterances() {
+        let mut r = rig(vec!["你好", "你好 世界", "你好 世界", "谢谢。", "谢谢。", "Hi"], 10);
+        r.ins.feed(&SPEECH);
+        r.ins.feed(&SPEECH);
+        r.ins.feed(&PAUSE);
+        assert_eq!(r.sink.typed(), "你好世界");
+        r.ins.feed(&SPEECH);
+        r.ins.feed(&PAUSE);
+        assert_eq!(r.sink.typed(), "你好世界谢谢。");
+        r.ins.feed(&SPEECH);
+        r.ins.end();
+        assert_eq!(r.sink.typed(), "你好世界谢谢。Hi");
     }
 
     #[test]

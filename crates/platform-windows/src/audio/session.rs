@@ -252,7 +252,8 @@ mod tests {
         c.start(&MicChoice::SystemDefault).unwrap();
         b.feed().push_native(&vec![0.5; 4800 * 2], 48_000, 2); // 100 ms
         let samples = c.read();
-        assert_eq!(samples.len(), 1600);
+        // 100 ms at 16 kHz, less the ~2 ms the resampler's filter waits for.
+        assert!((1560..=1600).contains(&samples.len()), "got {}", samples.len());
         assert!(c.level() > 0.9);
         assert!(c.read().is_empty());
         b.feed().push_native(&vec![0.0; 4800 * 2], 48_000, 2);
@@ -335,6 +336,8 @@ mod tests {
         assert!(c.is_open());
         // New default runs at 44.1 kHz stereo.
         b.feed().push_native(&vec![0.1; 441 * 2], 44_100, 2);
-        assert_eq!(c.read().len(), 160 + 160);
+        // 10 ms from each device, less the resampler's ~2 ms wait on each.
+        let n = c.read().len();
+        assert!((250..=320).contains(&n), "got {n}");
     }
 }
