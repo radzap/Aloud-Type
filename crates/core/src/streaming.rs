@@ -114,8 +114,16 @@ pub struct StreamingInsertion<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock
     preroll: Vec<f32>,
     /// Everything typed this Dictation.
     typed: String,
-    /// Context given to the recognizer for the current utterance.
+    /// Context given to the recognizer for the current utterance, and the language it is
+    /// written in: decodes in another language get no prompt.
     prompt: Option<String>,
+    prompt_language: Option<String>,
+    /// The text typed in `context_language` since the language last changed: the source of
+    /// the next prompt, so a prompt never mixes languages.
+    context: String,
+    context_language: Option<String>,
+    /// The language the last decode used (after any language check).
+    decoded_language: String,
     start: Option<Millis>,
     fed_samples: u64,
     fault: Option<TypingFault>,
@@ -159,6 +167,10 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
             preroll: Vec::new(),
             typed: String::new(),
             prompt: None,
+            prompt_language: None,
+            context: String::new(),
+            context_language: None,
+            decoded_language: String::new(),
             start: None,
             fed_samples: 0,
             fault: None,
@@ -291,12 +303,17 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
             .previous
             .iter()
             .zip(&words)
-            .take_while(|(a, b)| a == b)
+            .take_while(|(a, b)| same_word(a, b))
             .count();
         // Quiet audio after the words changed none of them: the last word is finished too.
-        let settled = self.quiet_samples > 0 && !words.is_empty() && words == self.previous;
+        let settled = self.quiet_samples > 0
+            && !words.is_empty()
+            && words.len() == self.previous.len()
+            && agreed == words.len();
         self.previous = words.clone();
         // Otherwise hold back the last agreed word until a later decode confirms it.
+        // Agreed words are typed as the newest decode spells them: each has an agreed word
+        // after it, so its punctuation is not a guessed sentence end.
         let upto = if settled {
             words.len()
         } else {
@@ -316,7 +333,8 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
         self.previous.clear();
         self.typed_words = 0;
         self.quiet_samples = 0;
-        self.prompt = prompt_tail(&self.typed, self.config.prompt_chars);
+        self.prompt = prompt_tail(&self.context, self.config.prompt_chars);
+        self.prompt_language = self.context_language.clone();
         self.check_too_slow(&words);
     }
 
@@ -364,18 +382,21 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
     fn decode_audio(&mut self) -> Vec<String> {
         let language = self.decode_language();
         let mut started = self.clock.now();
-        let mut segments =
-            self.recognizer
-                .recognize(&self.audio, &language, self.prompt.as_deref());
+        let prompt = prompt_in(&self.prompt, &self.prompt_language, &language);
+        let mut segments = self.recognizer.recognize(&self.audio, &language, prompt);
         let mut ended = self.clock.now();
-        if let Some(changed) = self.detect_language(&language) {
+        let mut used = language;
+        if let Some(changed) = self.detect_language(&used) {
+            // The prompt is in the language just rejected: a decode in another language
+            // with it tends to translate (ADR 0001, cause 3).
+            let prompt = prompt_in(&self.prompt, &self.prompt_language, &changed);
             started = self.clock.now();
-            segments = self
-                .recognizer
-                .recognize(&self.audio, &changed, self.prompt.as_deref());
+            segments = self.recognizer.recognize(&self.audio, &changed, prompt);
             ended = self.clock.now();
+            used = changed;
         }
         self.decode_ms = ended.saturating_sub(started);
+        self.decoded_language = used;
         segments
             .iter()
             .filter(|s| !should_drop(s, self.config.no_speech_threshold))
@@ -453,8 +474,41 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
         }
         self.sink.type_text(&text);
         self.typed.push_str(&text);
+        if self.context_language.as_deref() != Some(self.decoded_language.as_str()) {
+            self.context.clear();
+            self.context_language = Some(self.decoded_language.clone());
+        }
+        self.context.push_str(&text);
         self.typed_any = true;
         self.typed_words = upto;
+    }
+}
+
+/// `prompt` when it is written in `language`, the language of the decode.
+fn prompt_in<'a>(
+    prompt: &'a Option<String>,
+    prompt_language: &Option<String>,
+    language: &str,
+) -> Option<&'a str> {
+    prompt
+        .as_deref()
+        .filter(|_| prompt_language.as_deref() == Some(language))
+}
+
+/// Two decodes agree on a word when it differs at most in case and in the punctuation at
+/// its edges: the last word of a decode often carries a guessed sentence end ("world.")
+/// that the next decode changes ("world,"). Diacritics and inner marks count ("že" is not
+/// "ze", "don't" is not "dont"). A word of punctuation alone is compared exactly.
+fn same_word(a: &str, b: &str) -> bool {
+    let core = |w: &str| {
+        w.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase()
+    };
+    let (ca, cb) = (core(a), core(b));
+    if ca.is_empty() || cb.is_empty() {
+        a == b
+    } else {
+        ca == cb
     }
 }
 
@@ -809,17 +863,17 @@ mod tests {
 
     #[test]
     fn quiet_audio_that_changes_a_word_still_holds_the_last_one_back() {
-        let mut r = rig(vec!["hello wor", "hello world", "hello world."], 10);
+        let mut r = rig(vec!["hello wor", "hello world", "hello word."], 10);
         r.ins.feed(&SPEECH);
         r.ins.feed(&SPEECH);
         r.ins.feed(&SILENCE);
         assert_eq!(
             r.sink.typed(),
             "",
-            "\"world\" became \"world.\": only \"hello\" agreed, and it is still held back"
+            "\"world\" became \"word.\": only \"hello\" agreed, and it is still held back"
         );
         r.ins.feed(&PAUSE);
-        assert_eq!(r.sink.typed(), "hello world.");
+        assert_eq!(r.sink.typed(), "hello word.");
     }
 
     #[test]
@@ -837,6 +891,62 @@ mod tests {
         r.ins.feed(&SILENCE);
         r.ins.feed(&SPEECH);
         assert_eq!(*r.lens.borrow(), vec![8]);
+    }
+
+    #[test]
+    fn a_word_whose_punctuation_or_case_changed_still_counts_as_agreed() {
+        // The last word of a decode often gets a guessed sentence end that the next decode
+        // replaces: "world." then "world,".
+        let mut r = rig(
+            vec!["Hello world.", "Hello world, how", "Hello world, how are"],
+            10,
+        );
+        r.ins.feed(&SPEECH);
+        r.ins.feed(&SPEECH);
+        assert_eq!(
+            r.sink.typed(),
+            "Hello",
+            "agreed on two words, held one back"
+        );
+        r.ins.feed(&SPEECH);
+        assert_eq!(
+            r.sink.typed(),
+            "Hello world,",
+            "typed as the newest decode spells it"
+        );
+    }
+
+    #[test]
+    fn quiet_audio_that_only_adds_the_final_punctuation_settles_the_utterance() {
+        let mut r = rig(vec!["Hello world", "Hello world", "Hello world."], 10);
+        r.ins.feed(&SPEECH);
+        r.ins.feed(&SPEECH);
+        assert_eq!(r.sink.typed(), "Hello");
+        r.ins.feed(&SILENCE); // shorter than a pause: stays in the utterance
+        assert_eq!(r.sink.typed(), "Hello world.");
+    }
+
+    #[test]
+    fn words_differing_in_diacritics_do_not_agree() {
+        // Slovak "ze" and "že" are different words (and Slovak and Czech spellings
+        // differ by such marks): only case and edge punctuation are ignored.
+        let mut r = rig(vec!["ze je", "že je to", "že je to tak"], 10);
+        r.ins.feed(&SPEECH);
+        r.ins.feed(&SPEECH);
+        assert_eq!(r.sink.typed(), "");
+        r.ins.feed(&SPEECH);
+        assert_eq!(r.sink.typed(), "že je");
+    }
+
+    #[test]
+    fn same_word_ignores_case_and_edge_punctuation_only() {
+        assert!(same_word("World.", "world,"));
+        assert!(same_word("\"Hi\"", "hi"));
+        assert!(same_word("don't", "Don't?"));
+        assert!(!same_word("don't", "dont"));
+        assert!(!same_word("že", "ze"));
+        assert!(!same_word("—", "…"), "punctuation alone compares exactly");
+        assert!(same_word("…", "…"));
     }
 
     #[test]
@@ -957,15 +1067,18 @@ mod tests {
         r.ins.feed(&[0.9; 16_000]);
         assert_eq!(r.ins.fault(), None);
     }
-    /// Records the language of each decode and the length of each language detection.
+    /// Records the language and prompt of each decode and the length of each language
+    /// detection.
     struct Langs(
         FakeRecognizer,
         Rc<RefCell<Vec<String>>>,
         Rc<RefCell<Vec<usize>>>,
+        Rc<RefCell<Vec<Option<String>>>>,
     );
     impl Recognizer for Langs {
         fn recognize(&mut self, a: &[f32], l: &str, p: Option<&str>) -> Vec<Segment> {
             self.1.borrow_mut().push(l.into());
+            self.3.borrow_mut().push(p.map(Into::into));
             self.0.recognize(a, l, p)
         }
         fn last_decode_language_probs(&mut self) -> Vec<(&'static str, f32)> {
@@ -983,6 +1096,8 @@ mod tests {
         ins: StreamingInsertion<Langs, FakeVoiceGate, FakeSink, FakeClock>,
         langs: Rc<RefCell<Vec<String>>>,
         detects: Rc<RefCell<Vec<usize>>>,
+        prompts: Rc<RefCell<Vec<Option<String>>>>,
+        sink: FakeSink,
     }
 
     /// "auto" with detections at 0, 2 and 3 ms of speech.
@@ -995,10 +1110,12 @@ mod tests {
             ..StreamingConfig::default()
         };
         let candidates: Vec<String> = candidates.iter().map(|c| c.to_string()).collect();
+        let prompts = Rc::new(RefCell::new(Vec::new()));
+        let sink = FakeSink::default();
         let ins = StreamingInsertion::new(
-            Langs(rec, langs.clone(), detects.clone()),
+            Langs(rec, langs.clone(), detects.clone(), prompts.clone()),
             FakeVoiceGate(0.5),
-            FakeSink::default(),
+            sink.clone(),
             FakeClock::new(),
             cfg,
             "auto",
@@ -1008,7 +1125,43 @@ mod tests {
             ins,
             langs,
             detects,
+            prompts,
+            sink,
         }
+    }
+
+    #[test]
+    fn the_prompt_is_only_given_to_decodes_in_its_own_language() {
+        // A Slovak prompt in front of English audio pushes Whisper to translate (ADR 0001,
+        // cause 3), so text typed in one language is never the prompt in another.
+        let rec = FakeRecognizer::new()
+            .then(seg("Idem do mesta."))
+            .detects(vec![("sk", 0.9)])
+            // Next utterance: decoded in Slovak, detected as English, decoded again.
+            .then(seg("Idem do mesta."))
+            .detects(vec![("en", 0.95)])
+            .then(seg("Good morning."))
+            // Then an English utterance.
+            .then(seg("How are you?"))
+            .detects(vec![("en", 0.95)]);
+        let mut r = auto_rig(rec, None, &["sk", "en"]);
+        r.ins.feed(&MS);
+        r.ins.feed(&PAUSE);
+        r.ins.feed(&MS);
+        r.ins.feed(&PAUSE);
+        r.ins.feed(&MS);
+        r.ins.end();
+        assert_eq!(r.sink.typed(), "Idem do mesta. Good morning. How are you?");
+        assert_eq!(*r.langs.borrow(), vec!["sk", "sk", "en", "en"]);
+        assert_eq!(
+            *r.prompts.borrow(),
+            vec![
+                None,
+                Some("Idem do mesta.".to_string()),
+                None, // decoded again in English: the Slovak prompt is dropped
+                Some("Good morning.".to_string()), // only text typed in English
+            ]
+        );
     }
 
     #[test]

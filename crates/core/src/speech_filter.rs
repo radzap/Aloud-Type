@@ -33,9 +33,17 @@ const HALLUCINATION_NO_SPEECH: f32 = 0.3;
 /// ... or when its least confident word is below this.
 const HALLUCINATION_CONFIDENCE: f32 = 0.5;
 
+/// A segment over the no-speech threshold is still kept when the mean log-probability
+/// of its words is at least this: the rule of OpenAI's reference decoder (no-speech
+/// above 0.6 *and* average log-probability below -1.0). The recognizer decodes a whole
+/// utterance, up to 1 s of pre-roll and the quiet after it included, as one segment, so
+/// a high no-speech score alone would throw away a short phrase that was clearly spoken.
+/// Hallucinations over noise stay covered by the blocklist and caption checks.
+const MIN_MEAN_LOG_CONFIDENCE: f32 = -1.0;
+
 /// True if the segment should be dropped.
 pub fn should_drop(segment: &Segment, no_speech_threshold: f32) -> bool {
-    segment.no_speech_prob >= no_speech_threshold
+    (segment.no_speech_prob >= no_speech_threshold && !decoded_confidently(segment))
         || is_caption(&segment.text)
         || (HALLUCINATIONS.contains(&normalize(&segment.text).as_str()) && doubtful(segment))
 }
@@ -53,6 +61,21 @@ fn is_caption(text: &str) -> bool {
                 && t.ends_with(close)
                 && !t[1..t.len() - 1].contains([open, close])
         })
+}
+
+/// The words' mean log-confidence reaches [`MIN_MEAN_LOG_CONFIDENCE`]. A word's confidence
+/// is that of its weakest token, so this errs towards dropping. Without word confidences
+/// there is nothing to vouch for the segment.
+fn decoded_confidently(segment: &Segment) -> bool {
+    if segment.words.is_empty() {
+        return false;
+    }
+    let sum: f32 = segment
+        .words
+        .iter()
+        .map(|w| w.confidence.max(f32::MIN_POSITIVE).ln())
+        .sum();
+    sum / segment.words.len() as f32 >= MIN_MEAN_LOG_CONFIDENCE
 }
 
 /// Without word confidences there is nothing to vouch for the segment.
@@ -138,6 +161,28 @@ mod tests {
         let mut seg = sw("Thank you.", 0.05, 0.9);
         seg.words[1].confidence = 0.3;
         assert!(should_drop(&seg, 0.6), "one unsure word");
+    }
+
+    #[test]
+    fn keeps_a_high_no_speech_segment_whose_words_were_decoded_confidently() {
+        // One segment covers the whole utterance, pre-roll and trailing quiet included,
+        // so a short real phrase can score high on no-speech.
+        assert!(!should_drop(&sw("Send it to Anna.", 0.75, 0.8), 0.6));
+    }
+
+    #[test]
+    fn drops_a_high_no_speech_segment_whose_words_are_weak() {
+        assert!(should_drop(&sw("so the", 0.75, 0.2), 0.6));
+        // Mostly sure words, one guess: the mean log-probability is what counts.
+        let mut seg = sw("and then we", 0.7, 0.9);
+        seg.words[2].confidence = 0.01;
+        assert!(should_drop(&seg, 0.6));
+    }
+
+    #[test]
+    fn a_confident_hallucination_over_no_speech_is_still_dropped() {
+        assert!(should_drop(&sw("Thank you.", 0.8, 0.95), 0.6));
+        assert!(should_drop(&sw("[Music]", 0.8, 0.95), 0.6));
     }
 
     #[test]

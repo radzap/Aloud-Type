@@ -35,6 +35,13 @@ Measured with the small model, Windows TTS voices and the `lang_probe` example:
 - **Captions are dropped** (`is_caption` in `crates/core/src/speech_filter.rs`). Whisper writes "(speaking in foreign language)" while decoding in the wrong language; a whole segment in brackets or asterisks is never typed.
 - **Slowness is timed on the word-producing decode only.** The time a language check takes, including the decode it replaces, does not count towards switching the Dictation to typing at pauses.
 
+### Pre-roll
+
+Each utterance starts with up to 1 s of the audio recorded just before the voice gate heard speech (`preroll_ms`). It is real microphone audio, not added noise: Silero often catches a word's onset late, and with 400 or 600 ms "ask not" in the jfk clip came out as "As not". For language detection this means:
+
+- **The checkpoints count speech, not audio.** They start after the pre-roll (`preroll_samples`); counted from the start of the audio, 0.8 s of speech would pass as the 1.8 s check.
+- **The measurements include it.** `lang_probe` and `lang_decode_probe` put 1 s of silence before each clip, as the app does. Changing `preroll_ms` changes what the detection sees, so re-measure the thresholds after such a change.
+
 ## Rules
 
 Each rule names its cause.
