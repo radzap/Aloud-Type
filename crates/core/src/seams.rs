@@ -47,9 +47,11 @@ pub struct Segment {
 pub trait Recognizer {
     fn recognize(&mut self, audio: &[f32], language: &str, prompt: Option<&str>) -> Vec<Segment>;
 
-    /// Language the last decode used: the detected one when the language was "auto".
-    fn last_language(&self) -> Option<&'static str> {
-        None
+    /// How likely each language is to be the one spoken in `audio`, as (code, probability).
+    /// Empty when this recognizer cannot tell; decoding with "auto" then detects it.
+    fn language_probs(&mut self, audio: &[f32]) -> Vec<(&'static str, f32)> {
+        let _ = audio;
+        Vec::new()
     }
 }
 

@@ -43,6 +43,9 @@ pub struct Settings {
     /// Multilingual models only: dictate in the language of the keyboard layout in use when
     /// the Dictation key is pressed; `language` is the fallback when Whisper does not know it.
     pub language_from_keyboard: bool,
+    /// With the language "auto": the languages the user speaks (Whisper codes), the only
+    /// ones detected. Empty: the languages of the installed keyboard layouts.
+    pub spoken_languages: Vec<String>,
     pub gpu: Gpu,
     pub model_memory: ModelMemory,
     pub launch_at_login: bool,
@@ -64,6 +67,7 @@ impl Default for Settings {
             speech_model: DEFAULT_SPEECH_MODEL.into(),
             language: Language::Fixed("en".into()),
             language_from_keyboard: false,
+            spoken_languages: Vec::new(),
             gpu: Gpu::Auto,
             model_memory: ModelMemory::KeepLoaded,
             launch_at_login: false,
@@ -120,6 +124,8 @@ impl Schema for Settings {
             language,
             language_from_keyboard: h::get_bool(doc, "language_from_keyboard")?
                 .unwrap_or(d.language_from_keyboard),
+            spoken_languages: h::get_str_array(doc, "spoken_languages")?
+                .unwrap_or(d.spoken_languages),
             gpu,
             model_memory: parse_enum(doc, "model_memory", ModelMemory::parse)?
                 .unwrap_or(d.model_memory),
@@ -155,6 +161,11 @@ impl Schema for Settings {
         );
         if self.language_from_keyboard || doc.get("language_from_keyboard").is_some() {
             h::set_bool(doc, "language_from_keyboard", self.language_from_keyboard);
+        }
+        if self.spoken_languages.is_empty() {
+            h::remove(doc, "spoken_languages");
+        } else {
+            h::set_str_array(doc, "spoken_languages", &self.spoken_languages);
         }
         let gpu = match &self.gpu {
             Gpu::Auto => "auto".to_string(),

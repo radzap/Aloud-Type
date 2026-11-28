@@ -102,6 +102,7 @@ fn dictate(
         settings: Box::new(|| DictationSettings {
             language: "en".into(),
             language_from_keyboard: false,
+            spoken_languages: Vec::new(),
             microphone: Mic::SystemDefault,
         }),
         config: ControllerConfig::default(),

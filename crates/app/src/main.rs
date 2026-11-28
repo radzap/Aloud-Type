@@ -568,6 +568,10 @@ mod host {
                     let locale = keyboard_layout::focused_keyboard_locale();
                     d.language = dictation_language(&d, locale.as_deref());
                 }
+                if d.language == "auto" && d.spoken_languages.is_empty() {
+                    let layouts = keyboard_layout::installed_keyboard_locales();
+                    d.spoken_languages = spoken_languages(&d, &layouts);
+                }
                 d
             }),
             config: ControllerConfig::default(),

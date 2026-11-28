@@ -29,6 +29,7 @@ struct GuiThreadInfo {
 extern "system" {
     fn GetGUIThreadInfo(thread: u32, info: *mut GuiThreadInfo) -> i32;
     fn GetKeyboardLayout(thread: u32) -> isize;
+    fn GetKeyboardLayoutList(n: i32, list: *mut isize) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -58,22 +59,46 @@ pub fn focused_keyboard_locale() -> Option<String> {
         } else {
             fg_thread
         };
-        let hkl = GetKeyboardLayout(thread);
-        if hkl == 0 {
-            return None;
-        }
-        // The low word of the layout handle is its language id (an LCID with default sorting).
-        let lang_id = (hkl as usize & 0xFFFF) as u32;
-        let mut buf = [0u16; LOCALE_NAME_MAX_LENGTH];
-        let n = LCIDToLocaleName(
-            lang_id,
-            buf.as_mut_ptr(),
-            buf.len() as i32,
-            LOCALE_ALLOW_NEUTRAL_NAMES,
-        );
-        if n <= 1 {
-            return None;
-        }
-        Some(String::from_utf16_lossy(&buf[..n as usize - 1]))
+        layout_locale(GetKeyboardLayout(thread))
     }
+}
+
+/// Locale names of every installed keyboard layout (the Win+Space list), in its order.
+pub fn installed_keyboard_locales() -> Vec<String> {
+    unsafe {
+        let n = GetKeyboardLayoutList(0, std::ptr::null_mut());
+        if n <= 0 {
+            return Vec::new();
+        }
+        let mut list = vec![0isize; n as usize];
+        let n = GetKeyboardLayoutList(n, list.as_mut_ptr());
+        list.truncate(n.max(0) as usize);
+        let mut out: Vec<String> = Vec::new();
+        for l in list.into_iter().filter_map(|h| layout_locale(h)) {
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+        out
+    }
+}
+
+/// Locale name of a keyboard layout handle.
+unsafe fn layout_locale(hkl: isize) -> Option<String> {
+    if hkl == 0 {
+        return None;
+    }
+    // The low word of the layout handle is its language id (an LCID with default sorting).
+    let lang_id = (hkl as usize & 0xFFFF) as u32;
+    let mut buf = [0u16; LOCALE_NAME_MAX_LENGTH];
+    let n = LCIDToLocaleName(
+        lang_id,
+        buf.as_mut_ptr(),
+        buf.len() as i32,
+        LOCALE_ALLOW_NEUTRAL_NAMES,
+    );
+    if n <= 1 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..n as usize - 1]))
 }

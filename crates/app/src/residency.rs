@@ -259,15 +259,15 @@ impl Residency {
 
     /// The recognizer view of this model: blocks until a model is ready.
     pub fn recognizer(&self) -> ResidentRecognizer {
-        ResidentRecognizer(self.clone(), None)
+        ResidentRecognizer(self.clone())
     }
 }
 
-/// The residency's recognizer, and the language its last decode used.
-pub struct ResidentRecognizer(Residency, Option<&'static str>);
+pub struct ResidentRecognizer(Residency);
 
-impl Recognizer for ResidentRecognizer {
-    fn recognize(&mut self, audio: &[f32], language: &str, prompt: Option<&str>) -> Vec<Segment> {
+impl ResidentRecognizer {
+    /// Run `f` on the model, loading it first if needed; `None` when it cannot load.
+    fn with_model<T>(&mut self, f: impl FnOnce(&mut Model) -> T) -> Option<T> {
         let r = &self.0;
         let mut st = r.lock();
         let (id, mut model) = loop {
@@ -277,8 +277,7 @@ impl Recognizer for ResidentRecognizer {
             }
             if st.loading.is_none() {
                 if st.load_failed {
-                    self.1 = None;
-                    return Vec::new();
+                    return None;
                 }
                 let id = st.wanted.clone();
                 r.begin_load(&mut st, &id, false);
@@ -287,17 +286,24 @@ impl Recognizer for ResidentRecognizer {
             st = r.0.loaded.wait(st).unwrap_or_else(|e| e.into_inner());
         };
         drop(st);
-        let out = model.recognize(audio, language, prompt);
-        self.1 = model.last_language();
+        let out = f(&mut model);
         let mut st = r.lock();
         if st.model.is_none() {
             st.model = Some((id, model));
         }
-        out
+        Some(out)
+    }
+}
+
+impl Recognizer for ResidentRecognizer {
+    fn recognize(&mut self, audio: &[f32], language: &str, prompt: Option<&str>) -> Vec<Segment> {
+        self.with_model(|m| m.recognize(audio, language, prompt))
+            .unwrap_or_default()
     }
 
-    fn last_language(&self) -> Option<&'static str> {
-        self.1
+    fn language_probs(&mut self, audio: &[f32]) -> Vec<(&'static str, f32)> {
+        self.with_model(|m| m.language_probs(audio))
+            .unwrap_or_default()
     }
 }
 

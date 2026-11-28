@@ -1,0 +1,122 @@
+//! Real-time replay for latency: feeds a recording in 600 ms chunks at the pace a
+//! microphone delivers them, on the GPU, and prints every decode's time and when text was
+//! typed (in ms since the first chunk). `CTX=full|short` overrides the encoder context.
+//!
+//!   cargo run --release -p aloud-type-recognizer --features vulkan --example latency_replay -- //!       <model.bin> <silero.bin> <language> <gpu|cpu> <16k-mono.wav>...
+use aloud_type_core::streaming::{StreamingConfig, StreamingInsertion, TextSink};
+use aloud_type_core::{Clock, Millis, Recognizer, Segment};
+use aloud_type_recognizer::{SileroVoiceGate, WhisperRecognizer};
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+fn read_wav(path: &str) -> Vec<f32> {
+    let b = std::fs::read(path).expect("read wav");
+    let mut i = 12;
+    while i + 8 <= b.len() {
+        let len = u32::from_le_bytes(b[i + 4..i + 8].try_into().unwrap()) as usize;
+        if &b[i..i + 4] == b"data" {
+            let d = &b[i + 8..(i + 8 + len).min(b.len())];
+            return (0..d.len() / 2)
+                .map(|k| i16::from_le_bytes([d[2 * k], d[2 * k + 1]]) as f32 / 32768.0)
+                .collect();
+        }
+        i += 8 + len + (len & 1);
+    }
+    panic!("no data chunk");
+}
+
+#[derive(Clone)]
+struct Wall(Instant);
+impl Clock for Wall {
+    fn now(&self) -> Millis {
+        self.0.elapsed().as_millis() as Millis
+    }
+}
+
+struct Timed(WhisperRecognizer, Rc<RefCell<Vec<(usize, u128, String)>>>);
+impl Recognizer for Timed {
+    fn recognize(&mut self, a: &[f32], l: &str, p: Option<&str>) -> Vec<Segment> {
+        let t = Instant::now();
+        let out = self.0.recognize(a, l, p);
+        let ms = t.elapsed().as_millis();
+        if ms > 1000 {
+            let text: Vec<&str> = out.iter().map(|s| s.text.as_str()).collect();
+            println!(
+                "slow: {ms} ms over {} ms of audio: {}",
+                a.len() / 16,
+                text.join(" | ")
+            );
+        }
+        self.1
+            .borrow_mut()
+            .push((a.len() / 16, t.elapsed().as_millis(), l.to_string()));
+        out
+    }
+}
+
+#[derive(Clone)]
+struct Sink(Instant, Rc<RefCell<Vec<(u128, String)>>>);
+impl TextSink for Sink {
+    fn type_text(&mut self, t: &str) {
+        self.1
+            .borrow_mut()
+            .push((self.0.elapsed().as_millis(), t.to_string()));
+    }
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let gpu = (a[4] == "gpu").then_some(0);
+    let rec = WhisperRecognizer::load_on(Path::new(&a[1]), 4, gpu).expect("load model");
+    let mut audio = vec![0.0f32; 8_000];
+    for wav in &a[5..] {
+        audio.extend(read_wav(wav));
+        audio.extend(vec![0.0f32; 24_000]);
+    }
+    let decodes = Rc::new(RefCell::new(Vec::new()));
+    let typed = Rc::new(RefCell::new(Vec::new()));
+    // Warm up the GPU so the first decode does not pay for it.
+    let mut rec = rec;
+    // CTX=full or CTX=short overrides the context the device chose.
+    match std::env::var("CTX").as_deref() {
+        Ok("full") => rec.set_audio_ctx_margin(None),
+        Ok("short") => {
+            rec.set_audio_ctx_margin(Some(aloud_type_recognizer::DEFAULT_AUDIO_CTX_MARGIN))
+        }
+        _ => {}
+    }
+    rec.recognize(&vec![0.0; 16_000], &a[3], None);
+    let start = Instant::now();
+    let mut ins = StreamingInsertion::new(
+        Timed(rec, decodes.clone()),
+        SileroVoiceGate::load(Path::new(&a[2])).expect("vad"),
+        Sink(start, typed.clone()),
+        Wall(start),
+        StreamingConfig::default(),
+        &a[3],
+    );
+    for (k, chunk) in audio.chunks(9_600).enumerate() {
+        // The microphone delivers a chunk once it has been spoken.
+        let due = Duration::from_millis(((k + 1) * 600) as u64);
+        if let Some(wait) = due.checked_sub(start.elapsed()) {
+            std::thread::sleep(wait);
+        }
+        ins.feed(chunk);
+    }
+    ins.end();
+    let d = decodes.borrow();
+    println!(
+        "decodes (audio ms: decode ms): {}",
+        d.iter()
+            .map(|(len, ms, _)| format!("{len}:{ms}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let slow = d.iter().filter(|(_, ms, _)| *ms > 1000).count();
+    println!("decodes over 1 s (switch to type-on-pause): {slow}");
+    for (at, t) in typed.borrow().iter() {
+        println!("  {at:>6} ms  {t}");
+    }
+}

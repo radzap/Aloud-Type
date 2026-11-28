@@ -31,6 +31,9 @@ pub struct DictationSettings {
     pub language: String,
     /// Use the language of the keyboard layout active when the Dictation key is pressed.
     pub language_from_keyboard: bool,
+    /// With "auto": the languages the user speaks (Whisper codes), the only ones detected.
+    /// Empty for any language.
+    pub spoken_languages: Vec<String>,
     pub microphone: Mic,
 }
 
@@ -39,6 +42,7 @@ impl Default for DictationSettings {
         Self {
             language: "auto".into(),
             language_from_keyboard: false,
+            spoken_languages: Vec::new(),
             microphone: Mic::SystemDefault,
         }
     }
@@ -107,8 +111,8 @@ impl Recognizer for SharedRec {
     fn recognize(&mut self, a: &[f32], l: &str, p: Option<&str>) -> Vec<aloud_type_core::Segment> {
         self.0.borrow_mut().recognize(a, l, p)
     }
-    fn last_language(&self) -> Option<&'static str> {
-        self.0.borrow().last_language()
+    fn language_probs(&mut self, a: &[f32]) -> Vec<(&'static str, f32)> {
+        self.0.borrow_mut().language_probs(a)
     }
 }
 /// The voice gate, recording each verdict for the Listening indicator. Quiet
@@ -158,7 +162,8 @@ pub struct Controller<K: Keyboard, C: Clock + Clone> {
     latched: bool,
     residency: Option<Residency>,
     setup: Option<Box<dyn SetupGate>>,
-    /// The language the last "auto" Dictation settled on: the next one starts with it.
+    /// The language the last "auto" Dictation had strong evidence for: the next one
+    /// continues in it.
     last_language: Option<String>,
 }
 
@@ -354,7 +359,7 @@ impl<K: Keyboard, C: Clock + Clone> Controller<K, C> {
                     StreamingConfig::default(),
                     &settings.language,
                 )
-                .with_language_hint(self.last_language.as_deref());
+                .with_auto_language(self.last_language.as_deref(), &settings.spoken_languages);
                 self.session = Some(Session {
                     insertion,
                     pending: Vec::new(),

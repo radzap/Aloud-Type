@@ -61,6 +61,10 @@ const FULL_AUDIO_CTX: usize = 1500;
 /// Default margin: 2.56 s. In decode_bench (tiny.en to small, 3-11 s clips) it was 2.5-9x
 /// faster than the full context with the same text; 32 and 64 frames sometimes repeated
 /// phrases or added `[BLANK_AUDIO]`.
+///
+/// CPU only. On the GPU (Vulkan, RTX 3060, small model) a shortened context made single
+/// decodes take 1.5-3.7 s instead of 0.2 s, which sends Streaming insertion into typing only
+/// at pauses; the full context kept every decode under 0.25 s (`latency_replay` example).
 pub const DEFAULT_AUDIO_CTX_MARGIN: usize = 128;
 
 /// Encoder context for `samples` of audio plus `margin` frames, capped at the full 30 s.
@@ -106,7 +110,8 @@ impl WhisperRecognizer {
             state,
             threads: threads.max(1),
             detected: None,
-            ctx_margin: Some(DEFAULT_AUDIO_CTX_MARGIN),
+            // See DEFAULT_AUDIO_CTX_MARGIN: the GPU is fastest with the full context.
+            ctx_margin: gpu_device.is_none().then_some(DEFAULT_AUDIO_CTX_MARGIN),
         })
     }
 
@@ -123,6 +128,29 @@ impl WhisperRecognizer {
     /// Language Whisper used for the last decode (the detected one when the language was "auto").
     pub fn last_language(&self) -> Option<&'static str> {
         self.detected
+    }
+
+    /// How likely each language is to be the one spoken in `audio` (one encoder pass and
+    /// one decoder step). The encoder context is the one the last decode set.
+    pub fn try_language_probs(
+        &mut self,
+        audio: &[f32],
+    ) -> Result<Vec<(&'static str, f32)>, RecognizerError> {
+        if audio.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.state
+            .pcm_to_mel(audio, self.threads)
+            .map_err(|e| err("mel", e))?;
+        let (_, probs) = self
+            .state
+            .lang_detect(0, self.threads)
+            .map_err(|e| err("detect language", e))?;
+        Ok(probs
+            .iter()
+            .enumerate()
+            .filter_map(|(id, &p)| Some((whisper_rs::get_lang_str(id as i32)?, p)))
+            .collect())
     }
 
     pub fn try_recognize(
@@ -249,6 +277,13 @@ impl Recognizer for WhisperRecognizer {
                 eprintln!("recognizer: {e}");
                 Vec::new()
             })
+    }
+
+    fn language_probs(&mut self, audio: &[f32]) -> Vec<(&'static str, f32)> {
+        self.try_language_probs(audio).unwrap_or_else(|e| {
+            eprintln!("recognizer: {e}");
+            Vec::new()
+        })
     }
 }
 

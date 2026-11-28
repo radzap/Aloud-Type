@@ -375,7 +375,7 @@ pub fn run() -> iced::Result {
         .title("Aloud Type Settings")
         .subscription(App::subscription)
         .window(window::Settings {
-            size: Size::new(940.0, 710.0),
+            size: Size::new(940.0, 750.0),
             min_size: Some(Size::new(760.0, 480.0)),
             icon: app_icon(),
             ..window::Settings::default()

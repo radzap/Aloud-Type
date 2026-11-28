@@ -126,9 +126,29 @@ pub fn whisper_language_for_locale(locale: &str) -> Option<&'static str> {
     LANGUAGES.iter().find(|l| l.0 == code).map(|l| l.0)
 }
 
+/// The Whisper languages of `locales` (keyboard layouts), each once, in their order.
+pub fn whisper_languages_for_locales(locales: &[String]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for code in locales
+        .iter()
+        .filter_map(|l| whisper_language_for_locale(l))
+    {
+        if !out.contains(&code) {
+            out.push(code);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_layouts_give_each_language_once() {
+        let layouts = ["sk-SK", "en-US", "en-GB", "chr-Cher-US"].map(String::from);
+        assert_eq!(whisper_languages_for_locales(&layouts), vec!["sk", "en"]);
+    }
 
     #[test]
     fn keyboard_locales_map_to_whisper_codes() {

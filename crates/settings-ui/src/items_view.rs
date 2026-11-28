@@ -37,6 +37,8 @@ pub enum ItemsMsg {
     Microphone(Choice<Option<String>>),
     Language(Choice<Language>),
     LanguageFromKeyboard(bool),
+    AddSpokenLanguage(Choice<String>),
+    RemoveSpokenLanguage(String),
     Style(Choice<IndicatorStyle>),
     Vertical(Choice<VerticalPosition>),
     Horizontal(Choice<HorizontalPosition>),
@@ -90,6 +92,8 @@ impl<L: LoginItem, M: MicLister> ItemsPanel<L, M> {
             ItemsMsg::Microphone(c) => self.session.set_microphone(c.value),
             ItemsMsg::Language(c) => self.session.set_language(c.value),
             ItemsMsg::LanguageFromKeyboard(on) => self.session.set_language_from_keyboard(on),
+            ItemsMsg::AddSpokenLanguage(c) => self.session.add_spoken_language(&c.value),
+            ItemsMsg::RemoveSpokenLanguage(c) => self.session.remove_spoken_language(&c),
             ItemsMsg::Style(c) => self.session.set_indicator_style(c.value),
             ItemsMsg::Vertical(c) => self.session.set_vertical(c.value),
             ItemsMsg::Horizontal(c) => self.session.set_horizontal(c.value),
@@ -130,7 +134,7 @@ impl<L: LoginItem, M: MicLister> ItemsPanel<L, M> {
         let lang_sel = langs.iter().find(|c| c.value == s.language).cloned();
         if self.session.language_enabled() {
             let from_keyboard = s.language_from_keyboard;
-            column![
+            let field = column![
                 labelled(
                     if from_keyboard {
                         "Language (when the keyboard's language is not supported)"
@@ -146,14 +150,64 @@ impl<L: LoginItem, M: MicLister> ItemsPanel<L, M> {
                     .text_size(13),
                 muted("Read when you press the Dictation key, so switching the layout (Win+Space) switches the language."),
             ]
-            .spacing(6)
-            .into()
+            .spacing(6);
+            if s.language == Language::Auto {
+                field.push(self.spoken_languages_field()).into()
+            } else {
+                field.into()
+            }
         } else {
             labelled(
                 "Language",
                 muted("English (the chosen Speech model is English only)"),
             )
         }
+    }
+
+    /// With "auto": the languages the user speaks, the only ones detection chooses from.
+    fn spoken_languages_field(&self) -> Element<'_, ItemsMsg> {
+        let chosen = &self.session.settings().spoken_languages;
+        let name = |c: &str| aloud_type_models::languages::language_name(c).unwrap_or("?");
+        let mut chips = row![].spacing(6);
+        for code in chosen {
+            chips = chips.push(
+                button(text(format!("{}  ✕", name(code))).size(13))
+                    .style(button::secondary)
+                    .on_press(ItemsMsg::RemoveSpokenLanguage(code.clone())),
+            );
+        }
+        let addable: Vec<Choice<String>> = LANGUAGES
+            .iter()
+            .filter(|(c, _)| !chosen.iter().any(|x| x == c))
+            .map(|(c, n)| choice((*c).to_string(), n))
+            .collect();
+        let help = if chosen.is_empty() {
+            let keyboard = aloud_type_models::languages::whisper_languages_for_locales(
+                &aloud_type_platform_windows::keyboard_layout::installed_keyboard_locales(),
+            );
+            if keyboard.is_empty() {
+                "Auto chooses among all languages. Add the ones you speak to recognise them sooner."
+                    .to_string()
+            } else {
+                format!(
+                    "Auto chooses among your keyboard layouts' languages: {}. Add languages to choose others.",
+                    keyboard.iter().map(|c| name(c)).collect::<Vec<_>>().join(", ")
+                )
+            }
+        } else {
+            "Auto chooses only among these, and keeps the last one until another is clear."
+                .to_string()
+        };
+        column![
+            muted("Languages you speak"),
+            chips.wrap(),
+            pick_list(addable, None::<Choice<String>>, ItemsMsg::AddSpokenLanguage)
+                .placeholder("Add a language")
+                .width(Fill),
+            muted(help),
+        ]
+        .spacing(4)
+        .into()
     }
 
     /// The Listening indicator card: look and screen position.

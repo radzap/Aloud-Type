@@ -1,5 +1,6 @@
 //! Streaming insertion: confirmed-prefix typing of recognized words, with a
 //! type-on-pause fallback when the recognizer cannot keep up.
+use crate::language::choose;
 use crate::seams::*;
 use crate::speech_filter::should_drop;
 
@@ -47,9 +48,12 @@ pub struct StreamingConfig {
     pub max_utterance_samples: usize,
     /// Decoder lag behind real time beyond which the Dictation ends with a fault.
     pub too_slow_ms: Millis,
-    /// With the language "auto", a decode over at least this much audio fixes the
-    /// detected language for the rest of the Dictation. Shorter decodes detect it
-    /// unreliably.
+    /// With the language "auto", the language is detected at the first decode of an
+    /// utterance, again once it is this long, and again at `lock_language_ms`. From this
+    /// length on, a language strong among the user's languages alone switches to it.
+    pub recheck_language_ms: Millis,
+    /// With the language "auto", strong evidence over at least this much audio fixes the
+    /// language for the rest of the Dictation.
     pub lock_language_ms: Millis,
 }
 
@@ -63,6 +67,7 @@ impl Default for StreamingConfig {
             no_speech_threshold: 0.6,
             max_utterance_samples: 15_000 * SAMPLES_PER_MS as usize,
             too_slow_ms: 30_000,
+            recheck_language_ms: 1_800,
             lock_language_ms: 3_000,
         }
     }
@@ -76,10 +81,16 @@ pub struct StreamingInsertion<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock
     clock: C,
     config: StreamingConfig,
     language: String,
-    /// The language "auto" detected over enough audio: used for every later decode.
-    locked_language: Option<String>,
-    /// The language last detected, used by streaming decodes too short to detect it.
-    language_hint: Option<String>,
+    /// "auto" only: the languages the user speaks (empty: any).
+    candidates: Vec<String>,
+    /// "auto" only: the language decodes use. It changes only on strong evidence.
+    current_language: Option<String>,
+    /// "auto" only: the last language with strong evidence this Dictation.
+    confirmed_language: Option<String>,
+    /// Strong evidence over enough audio: no more detection this Dictation.
+    language_locked: bool,
+    /// Detections made in the open utterance (0 to 3, see `recheck_language_ms`).
+    language_checks: usize,
     audio: Vec<f32>,
     previous: Vec<String>,
     typed_words: usize,
@@ -100,6 +111,9 @@ pub struct StreamingInsertion<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock
     last_decode: Option<(usize, Vec<String>)>,
     /// Speech was pushed that no streaming decode has seen yet.
     undecoded: bool,
+    /// Pre-roll at the start of the open utterance: not speech, so language detection
+    /// checkpoints count from its end.
+    preroll_samples: usize,
 }
 
 impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V, T, C> {
@@ -118,8 +132,11 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
             clock,
             config,
             language: language.into(),
-            locked_language: None,
-            language_hint: None,
+            candidates: Vec::new(),
+            current_language: None,
+            confirmed_language: None,
+            language_locked: false,
+            language_checks: 0,
             audio: Vec::new(),
             previous: Vec::new(),
             typed_words: 0,
@@ -134,22 +151,23 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
             fault: None,
             last_decode: None,
             undecoded: false,
+            preroll_samples: 0,
         }
     }
 
-    /// Start from `language` (say, the one the last Dictation settled on) instead
-    /// of detecting it from the first fraction of a second of speech.
-    pub fn with_language_hint(mut self, language: Option<&str>) -> Self {
-        self.language_hint = language.map(Into::into);
+    /// With "auto": continue in `language` (the one the last Dictation confirmed) until
+    /// there is strong evidence for another, and choose only among `candidates` (the
+    /// languages the user speaks; empty for any).
+    pub fn with_auto_language(mut self, language: Option<&str>, candidates: &[String]) -> Self {
+        self.current_language = language.map(Into::into);
+        self.candidates = candidates.to_vec();
         self
     }
 
-    /// The language this Dictation settled on with "auto": the locked one, else
-    /// the last one detected. `None` for a fixed language.
+    /// With "auto": the last language this Dictation had strong evidence for, the one to
+    /// continue with next time. `None` for a fixed language or without strong evidence.
     pub fn detected_language(&self) -> Option<&str> {
-        self.locked_language
-            .as_deref()
-            .or(self.language_hint.as_deref())
+        self.confirmed_language.as_deref()
     }
 
     /// The Typing fault that ended this Dictation, if any.
@@ -184,6 +202,7 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
             // before it says so, and the audio just before may hold its start.
             let preroll = std::mem::take(&mut self.preroll);
             self.append(&preroll);
+            self.preroll_samples = preroll.len().min(self.audio.len());
         }
         self.append(samples);
     }
@@ -241,7 +260,7 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
 
     fn stream_decode(&mut self) {
         let started = self.clock.now();
-        let words = self.decode(false);
+        let words = self.decode();
         if self.clock.now().saturating_sub(started) > self.config.slow_decode_ms {
             self.fallback = true;
         }
@@ -261,9 +280,11 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
 
     /// Decode the whole utterance, type it all and start a fresh utterance.
     fn finish_utterance(&mut self) {
-        let words = self.decode(true);
+        let words = self.decode();
         self.type_words(&words, words.len());
         self.audio.clear();
+        self.language_checks = 0;
+        self.preroll_samples = 0;
         self.last_decode = None;
         self.previous.clear();
         self.typed_words = 0;
@@ -295,34 +316,22 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
         // Audio no decode has seen yet needs one; otherwise the last decode is final.
         let words = match self.last_decode.take() {
             Some((len, words)) if len == self.audio.len() => words,
-            _ => self.decode(true),
+            _ => self.decode(),
         };
         self.type_words(&words, words.len());
         self.audio.clear();
     }
 
-    /// A `closing` decode types everything it hears, so it never relies on the
-    /// hint: until the language is locked it detects the language itself.
-    fn decode(&mut self, closing: bool) -> Vec<String> {
-        let words = self.decode_audio(closing);
+    fn decode(&mut self) -> Vec<String> {
+        let words = self.decode_audio();
         self.last_decode = Some((self.audio.len(), words.clone()));
         words
     }
 
-    fn decode_audio(&mut self, closing: bool) -> Vec<String> {
-        let language = self.decode_language(closing).to_string();
-        let segments = self
-            .recognizer
-            .recognize(&self.audio, &language, self.prompt.as_deref());
-        if is_auto(&language) {
-            if let Some(detected) = self.recognizer.last_language() {
-                if self.audio.len() as u64 >= self.config.lock_language_ms * SAMPLES_PER_MS {
-                    self.locked_language = Some(detected.into());
-                }
-                self.language_hint = Some(detected.into());
-            }
-        }
-        segments
+    fn decode_audio(&mut self) -> Vec<String> {
+        let language = self.decode_language();
+        self.recognizer
+            .recognize(&self.audio, &language, self.prompt.as_deref())
             .iter()
             .filter(|s| !should_drop(s, self.config.no_speech_threshold))
             .flat_map(|s| {
@@ -339,19 +348,43 @@ impl<R: Recognizer, V: VoiceGate, T: TextSink, C: Clock> StreamingInsertion<R, V
             .collect()
     }
 
-    /// The language to decode the utterance in.
-    fn decode_language(&self, closing: bool) -> &str {
+    /// The language to decode the utterance in. With "auto" the language is detected
+    /// at a few lengths of each utterance until it is locked; between detections, and
+    /// whenever the evidence is weak, the language in use stays.
+    fn decode_language(&mut self) -> String {
         if !is_auto(&self.language) {
-            return &self.language;
+            return self.language.clone();
         }
-        if let Some(l) = &self.locked_language {
-            return l;
+        // Speech so far: the thresholds were measured after the pre-roll.
+        let audio_ms =
+            self.audio.len().saturating_sub(self.preroll_samples) as u64 / SAMPLES_PER_MS;
+        let checkpoints = [
+            0,
+            self.config.recheck_language_ms,
+            self.config.lock_language_ms,
+        ];
+        let due = checkpoints.iter().filter(|&&c| audio_ms >= c).count();
+        if !self.language_locked && due > self.language_checks {
+            self.language_checks = due;
+            let probs = self.recognizer.language_probs(&self.audio);
+            if let Some(c) = choose(
+                self.current_language.as_deref(),
+                &self.candidates,
+                &probs,
+                audio_ms,
+                self.config.recheck_language_ms,
+            ) {
+                if c.confident {
+                    self.confirmed_language = Some(c.language.clone());
+                    self.language_locked = audio_ms >= self.config.lock_language_ms;
+                }
+                self.current_language = Some(c.language);
+            }
         }
-        let enough = self.audio.len() as u64 >= self.config.lock_language_ms * SAMPLES_PER_MS;
-        match &self.language_hint {
-            Some(hint) if !closing && !enough => hint,
-            _ => "auto",
-        }
+        // Nothing known yet (a recognizer that cannot detect): Whisper's own detection.
+        self.current_language
+            .clone()
+            .unwrap_or_else(|| "auto".into())
     }
 
     fn type_words(&mut self, words: &[String], upto: usize) {
@@ -791,84 +824,127 @@ mod tests {
         r.ins.feed(&[0.9; 16_000]);
         assert_eq!(r.ins.fault(), None);
     }
-    /// Records the language each decode was asked for.
-    struct Langs(FakeRecognizer, Rc<RefCell<Vec<String>>>);
+    /// Records the language of each decode and the length of each language detection.
+    struct Langs(
+        FakeRecognizer,
+        Rc<RefCell<Vec<String>>>,
+        Rc<RefCell<Vec<usize>>>,
+    );
     impl Recognizer for Langs {
         fn recognize(&mut self, a: &[f32], l: &str, p: Option<&str>) -> Vec<Segment> {
             self.1.borrow_mut().push(l.into());
             self.0.recognize(a, l, p)
         }
-        fn last_language(&self) -> Option<&'static str> {
-            self.0.last_language()
+        fn language_probs(&mut self, a: &[f32]) -> Vec<(&'static str, f32)> {
+            self.2.borrow_mut().push(a.len());
+            self.0.language_probs(a)
         }
     }
 
     /// 1 ms of speech.
     const MS: [f32; 16] = [0.9; 16];
 
-    type AutoRig = (
-        StreamingInsertion<Langs, FakeVoiceGate, FakeSink, FakeClock>,
-        Rc<RefCell<Vec<String>>>,
-    );
+    struct AutoRig {
+        ins: StreamingInsertion<Langs, FakeVoiceGate, FakeSink, FakeClock>,
+        langs: Rc<RefCell<Vec<String>>>,
+        detects: Rc<RefCell<Vec<usize>>>,
+    }
 
-    fn auto_rig(rec: FakeRecognizer) -> AutoRig {
+    /// "auto" with detections at 0, 2 and 3 ms of audio.
+    fn auto_rig(rec: FakeRecognizer, last: Option<&str>, candidates: &[&str]) -> AutoRig {
         let langs = Rc::new(RefCell::new(Vec::new()));
+        let detects = Rc::new(RefCell::new(Vec::new()));
         let cfg = StreamingConfig {
+            recheck_language_ms: 2,
             lock_language_ms: 3,
             ..StreamingConfig::default()
         };
+        let candidates: Vec<String> = candidates.iter().map(|c| c.to_string()).collect();
         let ins = StreamingInsertion::new(
-            Langs(rec, langs.clone()),
+            Langs(rec, langs.clone(), detects.clone()),
             FakeVoiceGate(0.5),
             FakeSink::default(),
             FakeClock::new(),
             cfg,
             "auto",
-        );
-        (ins, langs)
-    }
-
-    #[test]
-    fn auto_language_is_locked_once_a_decode_covers_enough_audio() {
-        let rec = FakeRecognizer::new()
-            .then_in(seg("a"), "sk")
-            .then_in(seg("a b"), "cs")
-            .then_in(seg("a b c"), "en")
-            .then_in(seg("a b c d"), "de")
-            .then_in(seg("a b c d e"), "de");
-        let (mut ins, langs) = auto_rig(rec);
-        for _ in 0..5 {
-            ins.feed(&MS);
+        )
+        .with_auto_language(last, &candidates);
+        AutoRig {
+            ins,
+            langs,
+            detects,
         }
-        ins.feed(&PAUSE);
-        ins.feed(&MS);
-        assert_eq!(
-            *langs.borrow(),
-            vec!["auto", "sk", "auto", "en", "en", "en", "en"],
-            "short decodes start from the last detection; 3 ms locks it for the Dictation"
-        );
-        assert_eq!(ins.detected_language(), Some("en"));
     }
 
     #[test]
-    fn a_dictation_starts_from_the_hinted_language_and_closes_with_detection() {
+    fn auto_continues_in_the_last_language_through_weak_wrong_guesses() {
         let rec = FakeRecognizer::new()
-            .then(seg("ahoj"))
-            .then_in(seg("ahoj svet"), "sk");
-        let (ins, langs) = auto_rig(rec);
-        let mut ins = ins.with_language_hint(Some("cs"));
-        ins.feed(&MS);
-        ins.feed(&PAUSE);
-        assert_eq!(*langs.borrow(), vec!["cs", "auto"]);
-        assert_eq!(
-            ins.detected_language(),
-            Some("sk"),
-            "too short to lock, but the hint for what comes next"
-        );
+            .detects(vec![("pl", 0.63), ("sk", 0.15)])
+            .detects(vec![("pl", 0.88), ("sk", 0.01)]);
+        let mut r = auto_rig(rec, Some("sk"), &[]);
+        for _ in 0..2 {
+            r.ins.feed(&MS);
+        }
+        assert_eq!(*r.langs.borrow(), vec!["sk", "sk"]);
+        assert_eq!(r.ins.detected_language(), None, "no strong evidence yet");
     }
 
     #[test]
-    fn a_fixed_language_is_always_used_and_never_reported_as_detected() {
+    fn auto_detects_only_at_the_checkpoints_and_stops_once_locked() {
+        let rec = FakeRecognizer::new()
+            .detects(vec![("pl", 0.6), ("sk", 0.2)])
+            .detects(vec![("sk", 0.72), ("pl", 0.15)])
+            .detects(vec![("sk", 0.97)]);
+        let mut r = auto_rig(rec, None, &["sk", "en"]);
+        for _ in 0..6 {
+            r.ins.feed(&MS);
+        }
+        r.ins.feed(&PAUSE);
+        r.ins.feed(&MS);
+        assert_eq!(
+            *r.detects.borrow(),
+            vec![16, 32, 48],
+            "at 1, 2 and 3 ms of the first utterance, then locked"
+        );
+        assert_eq!(
+            *r.langs.borrow(),
+            vec!["sk"; 8],
+            "the best of the user's languages from the start"
+        );
+        assert_eq!(r.ins.detected_language(), Some("sk"));
+    }
+
+    #[test]
+    fn strong_evidence_switches_the_language_and_is_remembered() {
+        let rec = FakeRecognizer::new()
+            .detects(vec![("en", 0.97)])
+            .detects(vec![("ru", 0.41), ("sk", 0.17), ("en", 0.01)])
+            .detects(vec![("ru", 0.41), ("sk", 0.17), ("en", 0.01)]);
+        let mut r = auto_rig(rec, Some("sk"), &["sk", "en"]);
+        r.ins.feed(&MS);
+        assert_eq!(r.ins.detected_language(), Some("en"));
+        r.ins.feed(&PAUSE); // a new utterance detects again from its first decode
+        r.ins.feed(&MS);
+        r.ins.feed(&MS);
+        assert_eq!(
+            *r.langs.borrow(),
+            vec!["en", "en", "sk", "sk"],
+            "English at once; without strong evidence for English, at once Slovak again"
+        );
+        assert_eq!(r.ins.detected_language(), Some("sk"));
+    }
+
+    #[test]
+    fn a_recognizer_that_cannot_detect_decodes_with_auto() {
+        let mut r = auto_rig(FakeRecognizer::new(), None, &[]);
+        r.ins.feed(&MS);
+        r.ins.end();
+        assert_eq!(*r.langs.borrow(), vec!["auto"]);
+        assert_eq!(r.ins.detected_language(), None);
+    }
+
+    #[test]
+    fn a_fixed_language_is_always_used_and_never_detected() {
         let mut r = rig(vec!["a", "a b"], 10);
         r.ins.feed(&[0.9; 64_000]);
         r.ins.end();

@@ -133,3 +133,22 @@ fn engine_and_crate_versions_are_pinned() {
         pins::WHISPER_RS_SYS
     )));
 }
+
+#[test]
+fn language_probabilities_favour_the_spoken_language() {
+    let Some(model) = support::model("ggml-base.bin") else {
+        return;
+    };
+    let mut rec = WhisperRecognizer::load(&model).expect("load");
+    let probs = rec.language_probs(&support::wav("jfk.wav"));
+    let (best, p) = probs
+        .iter()
+        .copied()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("probabilities");
+    assert_eq!(best, "en");
+    assert!(p > 0.9, "{p}");
+    let total: f32 = probs.iter().map(|(_, p)| p).sum();
+    assert!((total - 1.0).abs() < 0.01, "{total}");
+    assert!(rec.language_probs(&[]).is_empty());
+}

@@ -603,16 +603,16 @@ impl Recognizer for Langs {
         self.1.borrow_mut().push(l.into());
         self.0.recognize(a, l, p)
     }
-    fn last_language(&self) -> Option<&'static str> {
-        self.0.last_language()
+    fn language_probs(&mut self, a: &[f32]) -> Vec<(&'static str, f32)> {
+        self.0.language_probs(a)
     }
 }
 
 #[test]
-fn the_next_auto_dictation_starts_in_the_language_the_last_one_locked() {
-    let mut rec = FakeRecognizer::new();
-    for _ in 0..50 {
-        rec = rec.then_in(seg("ahoj"), "sk");
+fn the_next_auto_dictation_continues_in_the_language_the_last_one_confirmed() {
+    let mut rec = FakeRecognizer::new().detects(vec![("sk", 0.97)]);
+    for _ in 0..10 {
+        rec = rec.detects(vec![("pl", 0.83), ("sk", 0.01)]);
     }
     let langs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let mut r = rig_rec(
@@ -621,21 +621,18 @@ fn the_next_auto_dictation_starts_in_the_language_the_last_one_locked() {
     );
     r.press();
     r.clock.advance(300);
-    r.speak(4_000);
+    r.speak(300);
     r.release();
-    assert!(
-        langs.borrow().iter().any(|l| l == "sk"),
-        "locked after about 3 s: {:?}",
-        langs.borrow()
-    );
+    assert_eq!(langs.borrow().first().map(String::as_str), Some("sk"));
     langs.borrow_mut().clear();
     r.press();
     r.clock.advance(300);
     r.speak(300);
-    assert_eq!(
-        langs.borrow().first().map(String::as_str),
-        Some("sk"),
-        "no guessing from the first fraction of a second"
-    );
     r.release();
+    assert!(!langs.borrow().is_empty());
+    assert!(
+        langs.borrow().iter().all(|l| l == "sk"),
+        "a weak guess (Polish at 0.83) never replaces it: {:?}",
+        langs.borrow()
+    );
 }

@@ -42,6 +42,7 @@ pub fn dictation_settings(s: &Settings) -> DictationSettings {
         // English-only models always dictate English.
         language_from_keyboard: s.language_from_keyboard
             && aloud_type_models::language_setting_enabled(&s.speech_model),
+        spoken_languages: s.spoken_languages.clone(),
         microphone: s
             .microphone
             .clone()
@@ -60,6 +61,18 @@ pub fn dictation_language(d: &DictationSettings, keyboard_locale: Option<&str>) 
         }
     }
     d.language.clone()
+}
+
+/// The languages "auto" chooses from: the ones set in Settings, else those of the installed
+/// keyboard layouts (locale names such as "sk-SK") that Whisper knows. Empty means any.
+pub fn spoken_languages(d: &DictationSettings, keyboard_locales: &[String]) -> Vec<String> {
+    if !d.spoken_languages.is_empty() {
+        return d.spoken_languages.clone();
+    }
+    aloud_type_models::languages::whisper_languages_for_locales(keyboard_locales)
+        .into_iter()
+        .map(String::from)
+        .collect()
 }
 
 /// The notice shown when the language Dictation uses was changed in Settings.

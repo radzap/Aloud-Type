@@ -37,6 +37,7 @@ fn settings_round_trip_through_a_new_open() {
         s.microphone = Some("USB Mic".into());
         s.language = Language::Auto;
         s.language_from_keyboard = true;
+        s.spoken_languages = vec!["sk".into(), "en".into()];
         s.gpu = Gpu::Device("NVIDIA".into());
         s.model_memory = ModelMemory::UnloadWhenIdle;
         s.launch_at_login = true;
@@ -55,6 +56,26 @@ fn settings_round_trip_through_a_new_open() {
         !text.contains("tap_threshold_ms"),
         "hidden value is not written unless set"
     );
+    assert!(
+        text.contains(r#"spoken_languages = ["sk", "en"]"#),
+        "{text}"
+    );
+}
+
+#[test]
+fn no_spoken_languages_are_not_written() {
+    let d = dir();
+    let p = d.path().join("settings.toml");
+    let mut f = ConfigFile::<Settings>::open(&p);
+    f.update(|s| s.spoken_languages = vec!["sk".into()])
+        .unwrap();
+    f.update(|s| s.spoken_languages.clear()).unwrap();
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert!(!text.contains("spoken_languages"), "{text}");
+    assert!(ConfigFile::<Settings>::open(&p)
+        .value()
+        .spoken_languages
+        .is_empty());
 }
 
 #[test]

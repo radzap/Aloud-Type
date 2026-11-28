@@ -298,6 +298,32 @@ impl<T: Transport, L: LoginItem, M: MicLister> ItemsSession<T, L, M> {
         }
     }
 
+    /// With "auto": add a language the user speaks (detection chooses only among them).
+    pub fn add_spoken_language(&mut self, code: &str) {
+        if self.language_enabled()
+            && !self
+                .config
+                .value()
+                .spoken_languages
+                .iter()
+                .any(|c| c == code)
+        {
+            self.save(|s| s.spoken_languages.push(code.to_string()));
+        }
+    }
+
+    pub fn remove_spoken_language(&mut self, code: &str) {
+        if self
+            .config
+            .value()
+            .spoken_languages
+            .iter()
+            .any(|c| c == code)
+        {
+            self.save(|s| s.spoken_languages.retain(|c| c != code));
+        }
+    }
+
     /// Multilingual models only: dictate in the keyboard layout's language.
     pub fn set_language_from_keyboard(&mut self, on: bool) {
         if self.language_enabled() {
@@ -490,6 +516,19 @@ mod tests {
         assert!(s.language_enabled());
         s.set_language(Language::Fixed("cs".into()));
         assert_eq!(reread(&p).language, Language::Fixed("cs".into()));
+    }
+
+    #[test]
+    fn spoken_languages_are_added_once_and_removed() {
+        let (mut s, fake, _d, p) = session(Login::default());
+        s.add_spoken_language("sk");
+        s.add_spoken_language("en");
+        s.add_spoken_language("sk");
+        assert_eq!(reread(&p).spoken_languages, vec!["sk", "en"]);
+        s.remove_spoken_language("sk");
+        s.remove_spoken_language("de");
+        assert_eq!(reread(&p).spoken_languages, vec!["en"]);
+        assert_eq!(fake.log.borrow().len(), 3, "only real changes are saved");
     }
 
     #[test]

@@ -16,9 +16,13 @@ pub trait Engine: Send {
         prompt: Option<&str>,
     ) -> Result<Vec<Segment>, RecognizerError>;
 
-    /// Language the last decode used (the detected one when the language was "auto").
-    fn last_language(&self) -> Option<&'static str> {
-        None
+    /// How likely each language is to be the one spoken; empty when unknown.
+    fn try_language_probs(
+        &mut self,
+        audio: &[f32],
+    ) -> Result<Vec<(&'static str, f32)>, RecognizerError> {
+        let _ = audio;
+        Ok(Vec::new())
     }
 }
 
@@ -451,8 +455,26 @@ impl Recognizer for GpuFallback {
             })
     }
 
-    fn last_language(&self) -> Option<&'static str> {
-        self.gpu.as_ref().or(self.cpu.as_ref())?.last_language()
+    fn language_probs(&mut self, audio: &[f32]) -> Vec<(&'static str, f32)> {
+        if let Some(gpu) = self.gpu.as_mut() {
+            match gpu.try_language_probs(audio) {
+                Ok(p) => return p,
+                Err(e) => {
+                    self.gpu = None;
+                    (self.on_gpu_error)(&e.to_string());
+                }
+            }
+        }
+        if self.cpu.is_none() {
+            self.cpu = self.load_cpu_logged();
+        }
+        let Some(cpu) = self.cpu.as_mut() else {
+            return Vec::new();
+        };
+        cpu.try_language_probs(audio).unwrap_or_else(|e| {
+            eprintln!("recognizer: {e}");
+            Vec::new()
+        })
     }
 }
 
@@ -591,8 +613,11 @@ impl Engine for WhisperRecognizer {
         WhisperRecognizer::try_recognize(self, audio, language, prompt)
     }
 
-    fn last_language(&self) -> Option<&'static str> {
-        WhisperRecognizer::last_language(self)
+    fn try_language_probs(
+        &mut self,
+        audio: &[f32],
+    ) -> Result<Vec<(&'static str, f32)>, RecognizerError> {
+        WhisperRecognizer::try_language_probs(self, audio)
     }
 }
 

@@ -36,7 +36,23 @@ const HALLUCINATION_CONFIDENCE: f32 = 0.5;
 /// True if the segment should be dropped.
 pub fn should_drop(segment: &Segment, no_speech_threshold: f32) -> bool {
     segment.no_speech_prob >= no_speech_threshold
+        || is_caption(&segment.text)
         || (HALLUCINATIONS.contains(&normalize(&segment.text).as_str()) && doubtful(segment))
+}
+
+/// A caption Whisper writes instead of words, such as "(speaking in foreign language)"
+/// (speech in another language than the one decoded), "[Music]" or "*laughs*": the whole
+/// segment in brackets or asterisks. Dictated speech never comes out that way.
+fn is_caption(text: &str) -> bool {
+    let t = text.trim();
+    [('(', ')'), ('[', ']'), ('*', '*')]
+        .iter()
+        .any(|&(open, close)| {
+            t.len() > 2
+                && t.starts_with(open)
+                && t.ends_with(close)
+                && !t[1..t.len() - 1].contains([open, close])
+        })
 }
 
 /// Without word confidences there is nothing to vouch for the segment.
@@ -53,6 +69,27 @@ fn doubtful(segment: &Segment) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_segment_captions_are_dropped_but_brackets_inside_speech_are_kept() {
+        for caption in [
+            "(speaking in foreign language)",
+            " [Music] ",
+            "*laughs*",
+            "(Musik)",
+        ] {
+            assert!(should_drop(&s(caption, 0.0), 0.6), "{caption}");
+        }
+        for speech in [
+            "Call me (after five).",
+            "(one) and (two)",
+            "[a] or [b]",
+            "()",
+            "Hello",
+        ] {
+            assert!(!should_drop(&s(speech, 0.0), 0.6), "{speech}");
+        }
+    }
 
     use crate::seams::Word;
 

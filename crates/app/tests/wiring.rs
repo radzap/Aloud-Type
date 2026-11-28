@@ -376,3 +376,29 @@ fn the_model_ready_notice_names_the_model_and_the_device() {
     );
     assert!(model_ready_notice("base-q5_1", None).ends_with("ready on the CPU"));
 }
+
+#[test]
+fn auto_chooses_from_the_set_languages_else_from_the_keyboard_layouts() {
+    let layouts = ["sk-SK", "en-US", "en-GB", "chr-Cher-US"].map(String::from);
+    let mut d = aloud_type_app::DictationSettings::default();
+    assert_eq!(
+        spoken_languages(&d, &layouts),
+        vec!["sk", "en"],
+        "each known language once, in the layouts' order"
+    );
+    assert!(
+        spoken_languages(&d, &[]).is_empty(),
+        "no layouts: any language"
+    );
+    d.spoken_languages = vec!["cs".into()];
+    assert_eq!(spoken_languages(&d, &layouts), vec!["cs"]);
+}
+
+#[test]
+fn spoken_languages_reach_the_dictation_settings() {
+    let s = Settings {
+        spoken_languages: vec!["sk".into(), "en".into()],
+        ..Settings::default()
+    };
+    assert_eq!(dictation_settings(&s).spoken_languages, vec!["sk", "en"]);
+}
