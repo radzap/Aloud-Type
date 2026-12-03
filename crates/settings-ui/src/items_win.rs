@@ -10,8 +10,19 @@ pub struct WinLogin(AutoStart<WinRunKey>);
 
 impl WinLogin {
     pub fn new() -> Self {
-        Self(AutoStart::new(WinRunKey))
+        let mut login = Self(AutoStart::new(WinRunKey));
+        // Earlier builds registered this Settings executable instead of the
+        // resident one, so sign-in opened Settings. Re-point an existing entry.
+        if login.is_enabled() {
+            let _ = login.set_enabled(true);
+        }
+        login
     }
+}
+
+/// Launch at login starts the resident app, not this Settings executable.
+fn resident_exe() -> io::Result<std::path::PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name(crate::ipc::RESIDENT_EXE))
 }
 
 impl Default for WinLogin {
@@ -25,8 +36,7 @@ impl LoginItem for WinLogin {
         self.0.is_enabled()
     }
     fn set_enabled(&mut self, enabled: bool) -> io::Result<()> {
-        let exe = std::env::current_exe()?;
-        self.0.set_enabled(enabled, &exe)
+        self.0.set_enabled(enabled, &resident_exe()?)
     }
 }
 
